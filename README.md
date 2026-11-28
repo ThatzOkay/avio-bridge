@@ -24,6 +24,11 @@ Status: 0.1.0, nothing released. The host link is still the old 3.14 accessory g
 The split into crates is build-tested only (host and `armv7-unknown-linux-musleabihf`); the relay was
 not run again on hardware after it.
 
+## Permissions
+
+`udev/99-avio-link.rules` lets the logged-in user open the dongle without root (Avio installs an
+equivalent rule itself); install steps are in the file.
+
 ## License
 
 GPL-3.0-or-later for every crate (see `LICENSE`), the same as Avio. Modified versions that are

@@ -1,0 +1,6 @@
+# avio-link dongle: let the logged-in user open it (avio-linkctl, nusb clients) and keep
+# ModemManager away from its serial console. Install:
+#   sudo cp 99-avio-link.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+# Development id (pid.codes test PID 1209:0001, shared); match the product string as well.
+# Avio installs an equivalent rule itself (99-AVIO.rules).
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", ATTR{product}=="Avio Link", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
