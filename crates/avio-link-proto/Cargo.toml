@@ -1,0 +1,5 @@
+[package]
+name = "avio-link-proto"
+version = "0.1.0"
+edition = "2024"
+description = "HID control-channel messages between an Avio head unit and an avio-link dongle"
