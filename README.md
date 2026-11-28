@@ -26,6 +26,5 @@ not run again on hardware after it.
 
 ## License
 
-`avio-link-proto` is LGPL-2.1-only (same as Avio, so Avio can depend on it); every other crate is
-GPL-3.0-or-later. See `LICENSE` and `crates/avio-link-proto/LICENSE`. Modified versions that are
-distributed must stay open under the same terms; the licences do not forbid commercial use.
+GPL-3.0-or-later for every crate (see `LICENSE`), the same as Avio. Modified versions that are
+distributed must stay open under the same terms; the licence does not forbid commercial use.

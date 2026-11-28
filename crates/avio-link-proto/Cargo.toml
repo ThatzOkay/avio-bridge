@@ -2,5 +2,5 @@
 name = "avio-link-proto"
 version = "0.1.0"
 edition = "2024"
-license = "LGPL-2.1-only"
+license = "GPL-3.0-or-later"
 description = "HID control-channel messages between an Avio head unit and an avio-link dongle"
