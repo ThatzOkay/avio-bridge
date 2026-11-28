@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use avio_bridge_core::{Res, find_device, open_host_link, publish_phone_state};
+use avio_bridge_core::{RESET_REQUEST_FILE, Res, find_device, open_host_link, publish_phone_state};
 use avio_link_proto::PhoneState;
 use nusb::{
     descriptors::TransferType,
@@ -216,11 +216,11 @@ fn looks_like_version_request(b: &[u8]) -> bool {
 /// Runs the Android Auto relay forever: arms the phone on the host port, copies bytes
 /// between it and the host link, and resets the phone when the host session ends.
 pub fn run() -> ! {
-    let node = open_host_link();
+    let link = open_host_link();
     let (msgs_tx, msgs_rx) = mpsc::channel::<Msg>();
 
     // Host reader: lives for the whole run, the node can only be opened once.
-    let mut node_rx = node.try_clone().expect("clone gadget node");
+    let mut node_rx = link.rx;
     let host_tx = msgs_tx.clone();
     thread::spawn(move || {
         let mut buf = vec![0u8; BUF];
@@ -252,8 +252,16 @@ pub fn run() -> ! {
             publish_phone_state(state);
             published = Some(state);
         }
+        if std::fs::remove_file(RESET_REQUEST_FILE).is_ok() {
+            eprintln!("host asked for a fresh session: resetting the phone");
+            if let Some(p) = phone.take() {
+                teardown(p);
+            }
+            pending.clear();
+            live = false;
+        }
         if phone.is_none() {
-            match arm(next_id, node.try_clone().expect("clone gadget node"), msgs_tx.clone()) {
+            match arm(next_id, link.tx.try_clone().expect("clone host link"), msgs_tx.clone()) {
                 Ok(p) => {
                     next_id += 1;
                     live = false;

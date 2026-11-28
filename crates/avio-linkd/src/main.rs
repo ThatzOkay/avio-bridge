@@ -118,6 +118,7 @@ fn run_hook(dir: &Path, name: &str) {
 struct Out {
     f: File,
     seq: u8,
+    busy: bool,
 }
 
 impl Out {
@@ -129,10 +130,21 @@ impl Out {
         let t = Instant::now();
         loop {
             match self.f.write(&r) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if self.busy {
+                        eprintln!("hid: host is reading again");
+                        self.busy = false;
+                    }
+                    return;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if !patient || t.elapsed() > Duration::from_millis(500) {
-                        eprintln!("hid busy, dropped {m:?}");
+                        // The host only polls the IN endpoint while something has the
+                        // hidraw node open; log the change once, not every report.
+                        if !self.busy {
+                            eprintln!("hid: host is not reading, dropping reports");
+                            self.busy = true;
+                        }
                         return;
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -156,7 +168,7 @@ fn main() {
         eprintln!("open {} for write: {e}", cfg.hid.display());
         std::process::exit(1);
     });
-    let mut out = Out { f: wr, seq: 0 };
+    let mut out = Out { f: wr, seq: 0, busy: false };
 
     let (tx, rx) = mpsc::channel::<Message>();
     thread::spawn(move || {
