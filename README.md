@@ -23,3 +23,9 @@ Status: 0.1.0, nothing released. The host link is still the old 3.14 accessory g
 (`/dev/usb_accessory`, in `avio-bridge-core`); the FunctionFS port for the 6.18 kernel is open.
 The split into crates is build-tested only (host and `armv7-unknown-linux-musleabihf`); the relay was
 not run again on hardware after it.
+
+## License
+
+`avio-link-proto` is LGPL-2.1-only (same as Avio, so Avio can depend on it); every other crate is
+GPL-3.0-or-later. See `LICENSE` and `crates/avio-link-proto/LICENSE`. Modified versions that are
+distributed must stay open under the same terms; the licences do not forbid commercial use.

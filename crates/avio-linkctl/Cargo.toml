@@ -2,6 +2,7 @@
 name = "avio-linkctl"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 avio-link-proto = { path = "../avio-link-proto" }

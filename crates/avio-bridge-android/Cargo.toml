@@ -2,6 +2,7 @@
 name = "avio-bridge-android"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 description = "Android Auto relay of the avio-link bridge: AOA handshake and bulk copy"
 
 [dependencies]
