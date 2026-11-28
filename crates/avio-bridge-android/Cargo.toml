@@ -1,0 +1,11 @@
+[package]
+name = "avio-bridge-android"
+version = "0.1.0"
+edition = "2024"
+description = "Android Auto relay of the avio-link bridge: AOA handshake and bulk copy"
+
+[dependencies]
+avio-bridge-core = { path = "../avio-bridge-core" }
+avio-link-proto = { path = "../avio-link-proto" }
+futures-lite = "2.6.1"
+nusb = "0.2.9"

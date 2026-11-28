@@ -4,5 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-futures-lite = "2.6.1"
-nusb = "0.2.9"
+avio-bridge-android = { path = "../avio-bridge-android" }
+avio-bridge-carplay = { path = "../avio-bridge-carplay" }

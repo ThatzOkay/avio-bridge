@@ -6,7 +6,32 @@ version = 4
 name = "avio-bridge"
 version = "0.1.0"
 dependencies = [
+ "avio-bridge-android",
+ "avio-bridge-carplay",
+]
+
+[[package]]
+name = "avio-bridge-android"
+version = "0.1.0"
+dependencies = [
+ "avio-bridge-core",
+ "avio-link-proto",
  "futures-lite",
+ "nusb",
+]
+
+[[package]]
+name = "avio-bridge-carplay"
+version = "0.1.0"
+dependencies = [
+ "avio-bridge-core",
+]
+
+[[package]]
+name = "avio-bridge-core"
+version = "0.1.0"
+dependencies = [
+ "avio-link-proto",
  "nusb",
 ]
 

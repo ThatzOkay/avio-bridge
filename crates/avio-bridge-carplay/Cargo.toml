@@ -1,0 +1,8 @@
+[package]
+name = "avio-bridge-carplay"
+version = "0.1.0"
+edition = "2024"
+description = "CarPlay side of the avio-link bridge (not implemented yet)"
+
+[dependencies]
+avio-bridge-core = { path = "../avio-bridge-core" }
