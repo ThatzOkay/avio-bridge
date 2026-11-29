@@ -1,0 +1,62 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  # Opens or updates the release PR (version bump + changelog); releases when it is merged.
+  release-plz:
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.release.outputs.releases_created }}
+      tag: ${{ fromJSON(steps.release.outputs.releases)[0].tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - id: release
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Attaches the binaries to the release that was just created.
+  binaries:
+    needs: release-plz
+    if: needs.release-plz.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-plz.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Dongle binaries (armv7 musl)
+        run: cross build --release --target armv7-unknown-linux-musleabihf -p avio-bridge
+      - name: Host tool (x86_64)
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p avio-linkctl
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-plz.outputs.tag }}
+        run: |
+          cp target/armv7-unknown-linux-musleabihf/release/avio-bridge avio-bridge-armv7
+          cp target/x86_64-unknown-linux-gnu/release/avio-linkctl avio-linkctl-x86_64
+          sha256sum avio-bridge-armv7 avio-linkctl-x86_64 > SHA256SUMS
+          gh release upload "$TAG" avio-bridge-armv7 avio-linkctl-x86_64 SHA256SUMS --clobber

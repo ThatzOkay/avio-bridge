@@ -1,0 +1,54 @@
+# One version for the whole workspace, one tag and GitHub release per version (`v0.2.0`).
+# Nothing is published to crates.io; the release carries the dongle binaries instead.
+[workspace]
+publish = false
+git_release_enable = false
+git_tag_enable = false
+changelog_update = false
+
+[[package]]
+name = "avio-bridge"
+version_group = "avio-bridge"
+git_release_enable = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+  "avio-link-proto",
+  "avio-link-tcp",
+  "avio-link-web",
+  "avio-bridge-core",
+  "avio-bridge-android",
+  "avio-bridge-carplay",
+  "avio-linkctl",
+]
+
+[[package]]
+name = "avio-link-proto"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-link-tcp"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-link-web"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-bridge-core"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-bridge-android"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-bridge-carplay"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-linkctl"
+version_group = "avio-bridge"
