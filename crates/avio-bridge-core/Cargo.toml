@@ -6,5 +6,4 @@ license = "GPL-3.0-or-later"
 description = "Shared pieces of the avio-link bridge: host link to Avio, USB helpers, phone state"
 
 [dependencies]
-avio-link-proto = { path = "../avio-link-proto" }
 nusb = "0.2.9"

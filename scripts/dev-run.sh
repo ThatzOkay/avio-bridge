@@ -3,7 +3,7 @@
 # a reboot returns the dongle to the flashed rootfs.
 #
 #   scripts/dev-run.sh avio-bridge android      build, copy, stop the old one, run in the foreground
-#   scripts/dev-run.sh -d avio-linkd            same, but detached; log in /tmp/avio-dev/avio-linkd.log
+#   scripts/dev-run.sh -d avio-bridge android    same, but detached; log in /tmp/avio-dev/avio-bridge.log
 #   AVIO_HOST=192.168.50.2 scripts/dev-run.sh avio-bridge android    over the Wi-Fi AP instead of NCM
 #
 # A daemon that the rootfs supervises (init respawns it) may come back next to your copy:

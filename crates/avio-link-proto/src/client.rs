@@ -1,0 +1,232 @@
+//! Blocking client for the dongle's control channel (TCP, `10.10.10.1:42069`). Used by
+//! `avio-linkctl`; Avio can use it as well.
+//!
+//! ```no_run
+//! # use avio_link_proto::{auth::Key, client::{Connection, Init}, commands::system::*};
+//! let key = Key::load("avio-link.key")?;
+//! let mut dongle = Connection::connect("10.10.10.1:42069")?;
+//! if dongle.init(&key)? == Init::Unpaired {
+//!     dongle.pair(&key)?; // first plug-in: hand the dongle our key
+//!     dongle.init(&key)?;
+//! }
+//! let kernel = dongle.request(COMMAND_TYPE, SystemCommand::KernelVersion as u8, &[])?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
+
+use std::{
+    io::{self, Error, ErrorKind, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    time::Duration,
+};
+
+use crate::{
+    Message, decode, encode,
+    auth::{AuthError, Key, SEC_NONE, Session, random_nonce},
+    commands::{
+        android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneState},
+        system::{COMMAND_TYPE, SystemCommand},
+    },
+    payload_len,
+    shared::{CRC_SIZE, HEADER_SIZE, MAX_PACKET_SIZE, PROTO_VERSION},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of [`Connection::init`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Init {
+    /// The dongle proved it holds the key and the connection is authenticated.
+    Authenticated,
+    /// The dongle has no key yet: [`Connection::pair`] it.
+    Unpaired,
+}
+
+pub struct Connection {
+    stream: TcpStream,
+    session: Option<Session>,
+}
+
+fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::new(ErrorKind::InvalidData, e)
+}
+
+fn read_frame(stream: &mut impl Read) -> io::Result<Message> {
+    let mut frame = [0u8; MAX_PACKET_SIZE];
+    stream.read_exact(&mut frame[..HEADER_SIZE])?;
+    let len = payload_len(&frame[..HEADER_SIZE]).map_err(invalid)?;
+    let end = HEADER_SIZE + len + CRC_SIZE;
+    stream.read_exact(&mut frame[HEADER_SIZE..end])?;
+    decode(&frame[..end]).map_err(invalid)
+}
+
+impl Connection {
+    pub fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        Ok(Self { stream, session: None })
+    }
+
+    /// Replaces the default 5 s read/write timeout.
+    pub fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))
+    }
+
+    fn send(&mut self, cmd_type: u8, cmd: u8, payload: &[u8]) -> io::Result<()> {
+        let mut message = Message {
+            proto_version: PROTO_VERSION,
+            cmd_type,
+            cmd,
+            sec: SEC_NONE,
+            payload: heapless::Vec::from_slice(payload).map_err(|_| Error::new(ErrorKind::InvalidInput, "payload too large"))?,
+        };
+        if let Some(session) = &mut self.session {
+            session.seal(&mut message).map_err(|_| Error::new(ErrorKind::InvalidInput, "payload too large"))?;
+        }
+        let frame = encode(&message).map_err(|_| Error::new(ErrorKind::InvalidInput, "payload too large"))?;
+        self.stream.write_all(&frame)
+    }
+
+    fn recv(&mut self) -> io::Result<Message> {
+        let mut message = read_frame(&mut self.stream)?;
+        if let Some(session) = &mut self.session {
+            session.open(&mut message).map_err(invalid)?;
+        }
+        Ok(message)
+    }
+
+    /// Authenticates the connection. Call it right after connecting (on plug-in).
+    pub fn init(&mut self, key: &Key) -> io::Result<Init> {
+        self.session = None;
+        let nonce = random_nonce()?;
+        self.send(COMMAND_TYPE, SystemCommand::Init as u8, &nonce)?;
+        let answer = self.recv()?;
+        if answer.payload.is_empty() {
+            return Ok(Init::Unpaired);
+        }
+        let session = Session::connect(key, &nonce, &answer.payload).map_err(|e| match e {
+            AuthError::BadTag => Error::new(ErrorKind::PermissionDenied, "the dongle does not hold this key"),
+            e => invalid(e),
+        })?;
+        self.session = Some(session);
+        Ok(Init::Authenticated)
+    }
+
+    /// Gives the dongle its key. Accepted without authentication only while the dongle is
+    /// unpaired; on a paired one the connection must be [`init`](Self::init)ialised with the
+    /// old key and the dongle then switches to the new one (call `init` again with it).
+    pub fn pair(&mut self, key: &Key) -> io::Result<()> {
+        self.send(COMMAND_TYPE, SystemCommand::Pair as u8, key.as_bytes())?;
+        self.recv()?;
+        self.session = None;
+        Ok(())
+    }
+
+    /// Sends one command and returns the answer. Commands that fail on the dongle are not
+    /// answered, which shows up as a `WouldBlock`/`TimedOut` error.
+    pub fn request(&mut self, cmd_type: u8, cmd: u8, payload: &[u8]) -> io::Result<Message> {
+        self.send(cmd_type, cmd, payload)?;
+        self.recv()
+    }
+}
+
+
+impl Connection {
+    /// Starts an Android Auto session: the dongle resets the phone and waits for a fresh one.
+    /// Returns [`PhoneState::Armed`] when it is ready, [`PhoneState::None`] when no phone
+    /// showed up in time. Takes seconds; call it after [`init`](Self::init) and before
+    /// [`into_data`](Self::into_data).
+    pub fn open_android(&mut self) -> io::Result<PhoneState> {
+        let timeout = self.stream.read_timeout()?;
+        self.stream.set_read_timeout(Some(OPEN_TIMEOUT + TIMEOUT))?;
+        let answer = self.request(android::COMMAND_TYPE, AndroidCommand::Open as u8, &[]);
+        self.stream.set_read_timeout(timeout)?;
+        Ok(answer?.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8))
+    }
+
+    /// Turns the authenticated connection into the Android Auto byte stream: bytes written to
+    /// the [`DataWriter`] reach the phone, and what the phone sends is read from the
+    /// [`DataReader`]. Both are plain `Read`/`Write`, so they can sit where a USB bulk
+    /// endpoint did. Needs [`init`](Self::init) and [`open_android`](Self::open_android) first (bytes written earlier are dropped). Dropping either half and then the
+    /// other ends the session: the dongle resets the phone.
+    pub fn into_data(self) -> io::Result<(DataReader, DataWriter)> {
+        let session = self.session.ok_or_else(|| Error::new(ErrorKind::NotConnected, "not authenticated"))?;
+        self.stream.set_nodelay(true)?;
+        // The phone may stay silent for long; only the writer keeps a timeout.
+        self.stream.set_read_timeout(None)?;
+        let writer = self.stream.try_clone()?;
+        Ok((
+            DataReader { stream: self.stream, session: session.clone(), pending: Vec::new(), at: 0 },
+            DataWriter { stream: writer, session },
+        ))
+    }
+}
+
+/// Bytes from the phone. `read` blocks until the dongle sends some; `Ok(0)` means it closed.
+pub struct DataReader {
+    stream: TcpStream,
+    session: Session,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl Read for DataReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.pending.len() {
+            let mut message = match read_frame(&mut self.stream) {
+                Ok(message) => message,
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(0),
+                Err(e) => return Err(e),
+            };
+            self.session.open(&mut message).map_err(invalid)?;
+            if (message.cmd_type, message.cmd) == (android::COMMAND_TYPE, AndroidCommand::Data as u8) {
+                self.pending.clear();
+                self.pending.extend_from_slice(&message.payload);
+                self.at = 0;
+            }
+        }
+        let n = buf.len().min(self.pending.len() - self.at);
+        buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Bytes to the phone, split into frames of at most [`MAX_DATA`].
+pub struct DataWriter {
+    stream: TcpStream,
+    session: Session,
+}
+
+impl DataWriter {
+    /// Ends the tunnel for both halves: a blocked [`DataReader::read`] returns `Ok(0)` and the
+    /// dongle resets the phone.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+impl Write for DataWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let chunk = &buf[..buf.len().min(MAX_DATA)];
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let mut message = Message {
+            proto_version: PROTO_VERSION,
+            cmd_type: android::COMMAND_TYPE,
+            cmd: AndroidCommand::Data as u8,
+            sec: SEC_NONE,
+            payload: heapless::Vec::from_slice(chunk).map_err(|_| Error::new(ErrorKind::InvalidInput, "chunk too large"))?,
+        };
+        self.session.seal(&mut message).map_err(|_| Error::new(ErrorKind::InvalidInput, "chunk too large"))?;
+        let frame = encode(&message).map_err(|_| Error::new(ErrorKind::InvalidInput, "chunk too large"))?;
+        self.stream.write_all(&frame)?;
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

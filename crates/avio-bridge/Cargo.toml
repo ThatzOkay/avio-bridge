@@ -7,3 +7,16 @@ license = "GPL-3.0-or-later"
 [dependencies]
 avio-bridge-android = { path = "../avio-bridge-android" }
 avio-bridge-carplay = { path = "../avio-bridge-carplay" }
+avio-bridge-core = { path = "../avio-bridge-core" }
+avio-link-tcp = { path = "../avio-link-tcp" }
+avio-link-proto = { path = "../avio-link-proto" }
+avio-link-web = { path = "../avio-link-web" }
+tokio = { version = "1", features = [
+    "rt",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "signal",
+] }

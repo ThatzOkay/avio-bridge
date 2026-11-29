@@ -2,18 +2,59 @@
 //!
 //! `avio-bridge [android|carplay]` (default `android`).
 
-fn main() {
-    match std::env::args().nth(1).as_deref().unwrap_or("android") {
-        "android" => avio_bridge_android::run(),
-        "carplay" => {
-            if let Err(e) = avio_bridge_carplay::run() {
-                eprintln!("carplay: {e}");
-                std::process::exit(1);
-            }
-        }
-        other => {
-            eprintln!("usage: avio-bridge [android|carplay] (got {other:?})");
-            std::process::exit(2);
-        }
-    }
+// fn main() {
+//     match std::env::args().nth(1).as_deref().unwrap_or("android") {
+//         "android" => avio_bridge_android::run(),
+//         "carplay" => {
+//             if let Err(e) = avio_bridge_carplay::run() {
+//                 eprintln!("carplay: {e}");
+//                 std::process::exit(1);
+//             }
+//         }
+//         other => {
+//             eprintln!("usage: avio-bridge [android|carplay] (got {other:?})");
+//             std::process::exit(2);
+//         }
+//     }
+// }
+
+mod cable;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    //let state = Arc::new(AppState::new());
+
+    // The Android Auto relay is blocking work, so it gets its own thread; the control server
+    // below shares its phone state and reset requests through avio-link-proto.
+    // Android Auto bytes to and from Avio travel as `Data` frames over the control connection.
+    let phone_link = avio_bridge_core::new_host_link().unwrap_or_else(|e| {
+        eprintln!("host link: {e}");
+        std::process::exit(1);
+    });
+    std::thread::spawn(|| avio_bridge_android::run());
+    cable::watch();
+
+    // Shared key of this dongle, written by the first `Pair` from Avio (see avio-link-proto's auth).
+    let key_file = std::env::var("AVIO_KEY_FILE").unwrap_or_else(|_| "/etc/avio-link/key".into());
+    // Interface the control channel is restricted to; found from the routing table when unset.
+    let interface = std::env::var("AVIO_CONTROL_IFACE").ok();
+    let tcp_server = avio_link_tcp::new_tcp_server("10.10.10.1:42069", key_file, interface.as_deref())
+        .await
+        .and_then(|server| server.with_phone_link(phone_link))
+        .unwrap_or_else(|e| {
+            eprintln!("tcp server: {e}");
+            std::process::exit(1);
+        });
+
+    let web_server = avio_link_web::new_web_server("10.10.10.1:80", interface.as_deref()).await.unwrap_or_else(|e| {
+        eprintln!("web server: {e}");
+        std::process::exit(1);
+    });
+
+    tokio::spawn(tcp_server.run(|message| avio_link_proto::run_command(&message)));
+
+    //Every request is inside the webserver
+    tokio::spawn(web_server.run());
+
+    tokio::signal::ctrl_c().await.unwrap();
 }

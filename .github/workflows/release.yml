@@ -47,6 +47,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cross
+      # The web crate embeds frontend/dist. cross builds inside a container without bun, so the
+      # frontend is built here and avio-link-web/build.rs falls back to it.
+      - uses: oven-sh/setup-bun@v2
+      - name: Web frontend
+        working-directory: crates/avio-link-web/frontend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y brotli
+          bun install --frozen-lockfile
+          bun run build
       - name: Dongle binaries (armv7 musl)
         run: cross build --release --target armv7-unknown-linux-musleabihf -p avio-bridge
       - name: Host tool (x86_64)

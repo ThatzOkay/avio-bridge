@@ -1,28 +1,17 @@
 //! Pieces shared by the per-protocol bridges (`avio-bridge-android`, `avio-bridge-carplay`).
 
 use std::{
-    fs::{self, File, OpenOptions},
-    path::Path,
+    fs::File,
+    io,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::Mutex,
     thread,
     time::Duration,
 };
 
-use avio_link_proto::PhoneState;
 use nusb::{DeviceInfo, MaybeFuture};
 
-pub mod ffs;
-
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-/// Legacy host link on the 3.14 kernel: the accessory gadget node (one open only).
-pub const GADGET_NODE: &str = "/dev/usb_accessory";
-
-/// Where the bridge publishes the phone state for `avio-linkd` (`0` none, `1` armed, `2` live).
-pub const PHONE_STATE_FILE: &str = "/tmp/avio-link/phone-state";
-
-/// Written by the `session-start` hook of `avio-linkd`: the host starts a fresh session, so
-/// the phone side is reset and re-armed. The relay removes the file when it acts on it.
-pub const RESET_REQUEST_FILE: &str = "/tmp/avio-link/reset-request";
 
 /// The byte pipe to Avio: `rx` carries bytes from Avio, `tx` goes to Avio. Use
 /// `File::try_clone` for more handles.
@@ -31,35 +20,29 @@ pub struct HostLink {
     pub tx: File,
 }
 
-/// Opens the host link: FunctionFS (`/dev/avio-ffs`, 6.18 kernel) when it is mounted, else the
-/// legacy accessory node, waiting until one exists.
+static RELAY_END: Mutex<Option<HostLink>> = Mutex::new(None);
+
+/// Creates the pipe between the relay and the control server and returns the server's end;
+/// the relay's end is what [`open_host_link`] hands out. The server tunnels the bytes to Avio
+/// as `Data` frames (see `avio-link-proto`), so the relay never sees a socket.
+pub fn new_host_link() -> io::Result<UnixStream> {
+    let (relay, server) = UnixStream::pair()?;
+    let tx = File::from(OwnedFd::from(relay.try_clone()?));
+    let rx = File::from(OwnedFd::from(relay));
+    *RELAY_END.lock().expect("relay end lock") = Some(HostLink { rx, tx });
+    Ok(server)
+}
+
+/// The relay's end of the host link, waiting until [`new_host_link`] has made it.
 pub fn open_host_link() -> HostLink {
     loop {
-        if Path::new(ffs::FFS_DIR).join("ep0").exists() {
-            match ffs::open(Path::new(ffs::FFS_DIR)) {
-                Ok(l) => return l,
-                Err(e) => eprintln!("ffs: {e}"),
-            }
-        } else {
-            match OpenOptions::new().read(true).write(true).open(GADGET_NODE) {
-                Ok(f) => match f.try_clone() {
-                    Ok(tx) => return HostLink { rx: f, tx },
-                    Err(e) => eprintln!("clone {GADGET_NODE}: {e}"),
-                },
-                Err(e) => eprintln!("waiting for a host link ({GADGET_NODE} or {}): {e}", ffs::FFS_DIR),
-            }
+        if let Some(link) = RELAY_END.lock().expect("relay end lock").take() {
+            return link;
         }
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
 pub fn find_device(pred: impl Fn(&DeviceInfo) -> bool) -> Res<Option<DeviceInfo>> {
     Ok(nusb::list_devices().wait()?.find(|d| pred(d)))
-}
-
-/// Publishes the phone state for `avio-linkd`. Best effort: a missing directory is created,
-/// other errors are ignored.
-pub fn publish_phone_state(state: PhoneState) {
-    let _ = fs::create_dir_all("/tmp/avio-link");
-    let _ = fs::write(PHONE_STATE_FILE, format!("{}\n", state as u8));
 }

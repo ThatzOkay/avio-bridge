@@ -4,3 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "HID control-channel messages between an Avio head unit and an avio-link dongle"
+
+[dependencies]
+crc32fast = "1.5.6"
+heapless = "0.9.4"
+hmac = "0.12"
+sha2 = "0.10"

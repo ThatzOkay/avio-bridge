@@ -6,23 +6,25 @@ The dongle only provides primitives; the protocols live in Avio.
 
 | Crate | Runs on | What |
 |---|---|---|
-| `avio-link-proto` | both | HID control-channel messages (64-byte vendor reports): identity (`Hello`), presence (`Status`, about 1 per second), `SessionStart`/`Ready`/`SessionEnd`, `GetInfo`/`Info` (firmware version). Use it from Avio. |
-| `avio-linkd` | dongle | Answers the host on `/dev/hidg0`, runs `session-start`/`session-end` hooks (reset and re-arm the phone). Reads the phone state that the bridge publishes. |
-| `avio-bridge` | dongle | Binary that runs one protocol bridge: `avio-bridge [android\|carplay]`. |
-| `avio-bridge-core` | dongle | Shared pieces: the host link to Avio, USB helpers, phone-state file. |
-| `avio-bridge-android` | dongle | Wired Android Auto relay: AOA handshake with the phone on USB-A, raw bulk copy to the host; resets a stale phone session. Publishes the phone state. |
-| `avio-bridge-carplay` | dongle | CarPlay side (MFi chip, iAP2, iPhone role switch, NCM). Skeleton only, nothing implemented. |
-| `avio-linkctl` | PC | Probe tool that stands in for Avio: `probe`, `info`, `session`. |
+| `avio-link-proto` | both | Framed control protocol: a shared key (`Pair`, then a tagged session per connection, see `auth`), system commands (identity, firmware, uptime, reboot) and Android commands (`PhoneState`, `ResetSession`, `Open`, `Data`). Includes a blocking client for Avio. |
+| `avio-link-tcp` | dongle | The control server on the NCM address (`10.10.10.1:42069`, bound to that interface). Tunnels Android Auto bytes as `Data` frames and ends the session when the head unit closes or stops answering. |
+| `avio-link-web` | dongle | Status web page on `10.10.10.1:80`. |
+| `avio-bridge` | dongle | The dongle binary (no arguments): runs the Android relay, the control server and the web server, and keeps `ci_hdrc.0` in host role. |
+| `avio-bridge-core` | dongle | Shared pieces: the pipe between the relay and the control server, USB helpers. |
+| `avio-bridge-android` | dongle | Wired Android Auto relay: AOA handshake with the phone on USB-A and a raw bulk copy to the tunnel. Arms a phone only while a session is wanted, and never opens devices that cannot be phones (sticks, keyboards). |
+| `avio-bridge-carplay` | dongle | CarPlay side (MFi chip, iAP2, iPhone role switch). Skeleton only, nothing implemented and not run by `avio-bridge`. |
+| `avio-linkctl` | PC | Command line that stands in for Avio: `pair`, `firmware`, `kernel`, `uptime`, `phone`, `reset`, `data`, `reboot`. |
 
-Build for the dongle: `cargo build --release --target armv7-unknown-linux-musleabihf -p avio-linkd`
+Build for the dongle: `cargo build --release --target armv7-unknown-linux-musleabihf -p avio-bridge`
 (linker `arm-linux-musleabihf-gcc`, see `.cargo/config.toml`).
 
 Versioning: Semantic Versioning and Conventional Commits. The protocol version byte
 (`PROTO_VERSION`) changes only on a breaking wire change.
-Status: 0.1.0, nothing released. The host link is still the old 3.14 accessory gadget
-(`/dev/usb_accessory`, in `avio-bridge-core`); the FunctionFS port for the 6.18 kernel is open.
-The split into crates is build-tested only (host and `armv7-unknown-linux-musleabihf`); the relay was
-not run again on hardware after it.
+Status: 0.1.0, nothing released. The head unit reaches the dongle over TCP on the USB NCM link
+and must be paired once (`avio-linkctl pair`); the key lives in `/etc/avio-link/key` on the
+dongle's rootfs, so a rootfs flash unpairs it. Verified on hardware: pairing, the Android Auto
+version handshake through the tunnel (`avio-linkctl data`) and a session from Avio. Not verified:
+the dead-peer timeout (a head unit that vanishes mid-session).
 
 ## Permissions
 
