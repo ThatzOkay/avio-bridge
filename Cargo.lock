@@ -33,6 +33,7 @@ dependencies = [
  "avio-link-proto",
  "heapless",
  "libc",
+ "nusb",
 ]
 
 [[package]]

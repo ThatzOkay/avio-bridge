@@ -10,3 +10,4 @@ avio-bridge-core = { path = "../avio-bridge-core" }
 avio-link-proto = { path = "../avio-link-proto" }
 heapless = "0.9.4"
 libc = "0.2"
+nusb = "0.2.9"
