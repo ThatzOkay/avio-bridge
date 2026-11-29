@@ -21,8 +21,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
-      released: ${{ steps.release.outputs.releases_created }}
-      tag: ${{ fromJSON(steps.release.outputs.releases)[0].tag }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +33,11 @@ jobs:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Every workspace package shows up in `releases`; only avio-bridge owns the v{version} tag.
+      - id: tag
+        env:
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: echo "tag=$(jq -r '[.[] | select(.package_name == "avio-bridge") | .tag][0] // ""' <<< "$RELEASES")" >> "$GITHUB_OUTPUT"
       - uses: release-plz/action@v0.5
         with:
           command: release-pr
@@ -43,7 +47,7 @@ jobs:
   # Attaches the binaries to the release that was just created.
   binaries:
     needs: release-plz
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release-plz.outputs.released == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release-plz.outputs.tag != '') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
