@@ -1,87 +1,152 @@
-//! Host-side probe for an avio-link dongle (stands in for Avio while testing).
+//! Host-side client for an avio-link dongle (stands in for Avio while testing).
 //!
-//! `avio-linkctl [--dev /dev/hidrawN] probe`    send Hello, print what the dongle says for 4 s
-//! `avio-linkctl [--dev /dev/hidrawN] info`     ask for the firmware version
-//! `avio-linkctl [--dev /dev/hidrawN] session`  send SessionStart, wait for Ready
+//! `avio-linkctl [--addr 10.10.10.1:42069] [--key FILE] <command>`
 //!
-//! Without `--dev` it looks for a hidraw device whose name contains "Avio Link".
+//! `pair`      give an unpaired dongle the key (a fresh one is generated if the file is missing)
+//! System:     `kernel`, `firmware`, `uptime`, `reboot`
+//! Android:    `phone` (state of the phone side), `reset` (fresh session),
+//!             `data` (opens a session, sends an Android Auto version request through the
+//!             tunnel and prints what the phone answers)
+//!
+//! The key defaults to `$XDG_CONFIG_HOME/avio-link/key` (or `~/.config/avio-link/key`). Every
+//! command except `pair` authenticates first, as Avio does when the dongle is plugged in.
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    time::{Duration, Instant},
+    io::{ErrorKind, Read, Write},
+    path::PathBuf,
+    process::exit,
+    time::Duration,
 };
 
-use avio_link_proto::{Message, PROTO_VERSION, REPORT_LEN, caps};
+use avio_link_proto::{
+    auth::Key,
+    client::{Connection, Init},
+    commands::android::{self, AndroidCommand, PhoneState},
+    commands::system::{self, SystemCommand},
+};
 
-const O_NONBLOCK: i32 = 0o4000;
+const DEFAULT_ADDR: &str = "10.10.10.1:42069";
 
-fn find_dev() -> Option<String> {
-    for e in fs::read_dir("/sys/class/hidraw").ok()?.flatten() {
-        let uevent = fs::read_to_string(e.path().join("device/uevent")).unwrap_or_default();
-        if uevent.lines().any(|l| l.starts_with("HID_NAME=") && l.contains("Avio Link")) {
-            return Some(format!("/dev/{}", e.file_name().to_string_lossy()));
-        }
-    }
-    None
+fn usage() -> ! {
+    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data");
+    exit(2);
+}
+
+fn fail(what: &str, e: impl std::fmt::Display) -> ! {
+    eprintln!("{what}: {e}");
+    exit(1);
+}
+
+fn default_key_file() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("avio-link/key")
 }
 
 fn main() {
-    let mut dev = None;
-    let mut cmd = "probe".to_string();
+    let mut addr = DEFAULT_ADDR.to_string();
+    let mut key_file = default_key_file();
+    let mut command = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--dev" {
-            dev = args.next();
-        } else {
-            cmd = a;
+        match a.as_str() {
+            "--addr" => addr = args.next().unwrap_or_else(|| usage()),
+            "--key" => key_file = args.next().unwrap_or_else(|| usage()).into(),
+            _ if command.is_none() => command = Some(a),
+            _ => usage(),
         }
     }
-    let dev = dev.or_else(find_dev).unwrap_or_else(|| {
-        eprintln!("no avio-link dongle found (HID name containing \"Avio Link\"); pass --dev");
-        std::process::exit(1);
-    });
-    let mut f = OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(&dev).unwrap_or_else(|e| {
-        eprintln!("open {dev}: {e}");
-        std::process::exit(1);
-    });
-    println!("using {dev}");
+    let command = command.unwrap_or_else(|| usage());
 
-    let mut seq = 0u8;
-    let mut send = |f: &mut fs::File, m: Message| {
-        f.write_all(&m.encode(seq)).expect("hid write");
-        seq = seq.wrapping_add(1);
+    let (cmd_type, cmd) = match command.as_str() {
+        "pair" => (0, 0),
+        "kernel" => (system::COMMAND_TYPE, SystemCommand::KernelVersion as u8),
+        "firmware" => (system::COMMAND_TYPE, SystemCommand::FirmwareVersion as u8),
+        "uptime" => (system::COMMAND_TYPE, SystemCommand::Uptime as u8),
+        "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
+        "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
+        "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
+        "data" => (0, 0),
+        _ => usage(),
     };
-    send(&mut f, Message::Hello { proto: PROTO_VERSION, caps: caps::SETTINGS | caps::ANDROID_AUTO, name: "Avio".into() });
-    if cmd == "session" {
-        send(&mut f, Message::SessionStart);
-    }
-    if cmd == "info" {
-        send(&mut f, Message::GetInfo);
-    }
-    let until = Instant::now() + Duration::from_secs(if cmd == "session" { 10 } else { 4 });
-    let mut buf = [0u8; REPORT_LEN];
-    while Instant::now() < until {
-        match f.read(&mut buf) {
-            Ok(n) if n > 0 => match Message::decode(&buf[..n]) {
-                Some((s, m)) => {
-                    println!("#{s} {m:?}");
-                    if cmd == "info" && matches!(m, Message::Info { .. }) {
-                        return;
-                    }
-                    if cmd == "session" && m == Message::Ready {
-                        println!("session ready");
-                        return;
-                    }
-                }
-                None => println!("unknown report {:02x?}", &buf[..8]),
-            },
-            _ => std::thread::sleep(Duration::from_millis(20)),
+
+    let key = match Key::load(&key_file) {
+        Ok(key) => key,
+        Err(e) if e.kind() == ErrorKind::NotFound && command == "pair" => {
+            let key = Key::generate().unwrap_or_else(|e| fail("generate key", e));
+            key.save(&key_file).unwrap_or_else(|e| fail(&format!("write {}", key_file.display()), e));
+            eprintln!("new key in {}", key_file.display());
+            key
         }
+        Err(e) => fail(&format!("key {}", key_file.display()), e),
+    };
+
+    let mut dongle = Connection::connect(&addr).unwrap_or_else(|e| fail(&format!("connect {addr}"), e));
+    let init = dongle.init(&key).unwrap_or_else(|e| fail("init", e));
+
+    if command == "pair" {
+        if init == Init::Authenticated {
+            println!("already paired with this key");
+            return;
+        }
+        dongle.pair(&key).unwrap_or_else(|e| fail("pair", e));
+        println!("paired");
+        return;
     }
-    if cmd == "session" {
-        eprintln!("no Ready within 10 s");
-        std::process::exit(1);
+    if init == Init::Unpaired {
+        fail("dongle", "not paired yet, run `avio-linkctl pair` first");
     }
+
+    if command == "data" {
+        return data(dongle);
+    }
+
+    // A command that is unknown or fails on the dongle gets no answer, so a timeout says so.
+    dongle.set_timeout(Duration::from_secs(5)).ok();
+    let reply = dongle.request(cmd_type, cmd, &[]).unwrap_or_else(|e| match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => fail("request", "no answer (command unknown or failed on the dongle)"),
+        _ => fail("request", e),
+    });
+
+    match command.as_str() {
+        "uptime" => match <[u8; 4]>::try_from(&reply.payload[..]) {
+            Ok(b) => println!("{:.0} s", f32::from_le_bytes(b)),
+            Err(_) => println!("unexpected payload {:02x?}", &reply.payload[..]),
+        },
+        "reboot" => println!("rebooting"),
+        "phone" => println!("{:?}", reply.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8)),
+        "reset" => println!("ok"),
+        _ => println!("{}", String::from_utf8_lossy(&reply.payload)),
+    }
+}
+
+/// What Avio does: open a session, then talk Android Auto through the tunnel.
+fn data(mut dongle: Connection) {
+    let state = dongle.open_android().unwrap_or_else(|e| fail("open", e));
+    println!("session: {state:?}");
+    if state != PhoneState::Armed {
+        fail("open", "no phone on the dongle");
+    }
+    let (mut rx, mut tx) = dongle.into_data().unwrap_or_else(|e| fail("data", e));
+
+    // VERSION_REQUEST: channel 0, flags 0x03, length 6, message type 1, version 1.7.
+    let request = [0x00, 0x03, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x00, 0x07];
+    tx.write_all(&request).unwrap_or_else(|e| fail("write", e));
+    println!("sent    {request:02x?}");
+
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        match rx.read(&mut buf) {
+            Ok(n) if n > 0 => println!("phone   {:02x?}", &buf[..n]),
+            Ok(_) => println!("dongle closed the connection"),
+            Err(e) => println!("read: {e}"),
+        }
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    if !reader.is_finished() {
+        println!("no answer within 5 s");
+    }
+    exit(0);
 }

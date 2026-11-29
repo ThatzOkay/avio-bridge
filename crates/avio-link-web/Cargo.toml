@@ -1,0 +1,14 @@
+[package]
+name = "avio-link-web"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Web Server for status of avio-link dongle"
+
+[dependencies]
+avio-link-tcp = { path = "../avio-link-tcp" }
+nanofish = { version = "0.17", features = ["embassy"] }
+tokio = { version = "1", features = ["net", "rt", "io-util"] }
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
+embedded-io-async = "0.7"
+rust-embed = "8"

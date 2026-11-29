@@ -10,20 +10,26 @@
 //! is reset and re-armed, so every host session meets a fresh phone session.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Write},
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    sync::{
+        LazyLock, Mutex,
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
     thread,
     time::Duration,
 };
 
-use avio_bridge_core::{RESET_REQUEST_FILE, Res, find_device, open_host_link, publish_phone_state};
-use avio_link_proto::PhoneState;
+use avio_bridge_core::{Res, find_device, open_host_link};
+use avio_link_proto::commands::android::{
+    PhoneState, note_armed, session_wanted, set_phone_state, set_session_wanted, take_reset_request,
+};
 use nusb::{
     descriptors::TransferType,
     transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient},
     io::EndpointWrite,
-    Device, DeviceInfo, Interface, MaybeFuture,
+    Device, DeviceId, DeviceInfo, Interface, MaybeFuture,
 };
 
 const AOA_VID: u16 = 0x18d1;
@@ -42,8 +48,48 @@ const AOA_STRINGS: [&str; 6] = [
 
 const IGNORED_VENDORS: [u16; 2] = [0x05ac, 0x1d6b];
 
+/// Interface classes a phone never shows on its own: audio, HID, printer, mass storage, video.
+const NON_PHONE_INTERFACES: [u8; 5] = [0x01, 0x03, 0x07, 0x08, 0x0e];
+
+/// Probes of one device that may fail before it is left alone until it is unplugged.
+const MAX_PROBE_FAILURES: u32 = 3;
+
+/// Failed AOA probes per device, so a device that is not a phone (a stick, say) is not opened
+/// again every time the relay arms. Entries go when the device does.
+static PROBE_FAILURES: LazyLock<Mutex<HashMap<DeviceId, u32>>> = LazyLock::new(Default::default);
+
+/// True unless every interface is of a kind a phone does not expose alone. A device without
+/// interfaces stays a candidate.
+fn interfaces_may_be_phone(classes: impl Iterator<Item = u8>) -> bool {
+    let mut any = false;
+    for class in classes {
+        any = true;
+        if !NON_PHONE_INTERFACES.contains(&class) {
+            return true;
+        }
+    }
+    !any
+}
+
+/// Decided from the descriptors the kernel already exposes: nothing is opened.
 fn is_phone_candidate(d: &DeviceInfo) -> bool {
-    d.class() != 0x09 && !IGNORED_VENDORS.contains(&d.vendor_id())
+    d.class() != 0x09
+        && !IGNORED_VENDORS.contains(&d.vendor_id())
+        && interfaces_may_be_phone(d.interfaces().map(|i| i.class()))
+}
+
+/// The first phone candidate that has not failed [`MAX_PROBE_FAILURES`] probes.
+fn find_phone() -> Res<Option<DeviceInfo>> {
+    let devices: Vec<DeviceInfo> = nusb::list_devices().wait()?.collect();
+    let mut failures = PROBE_FAILURES.lock().expect("probe failures lock");
+    failures.retain(|id, _| devices.iter().any(|d| d.id() == *id));
+    Ok(devices
+        .into_iter()
+        .find(|d| is_phone_candidate(d) && failures.get(&d.id()).copied().unwrap_or(0) < MAX_PROBE_FAILURES))
+}
+
+fn note_probe_failure(id: DeviceId) {
+    *PROBE_FAILURES.lock().expect("probe failures lock").entry(id).or_insert(0) += 1;
 }
 
 fn is_accessory(d: &DeviceInfo) -> bool {
@@ -162,8 +208,11 @@ struct Phone {
 /// to the gadget node.
 fn arm(id: u64, mut node_tx: File, msgs: Sender<Msg>) -> Res<Phone> {
     reset_stale_accessory()?;
-    let phone = find_device(is_phone_candidate)?.ok_or("no phone on the host port")?;
-    aoa_switch(&phone)?;
+    let phone = find_phone()?.ok_or("no phone on the host port")?;
+    if let Err(e) = aoa_switch(&phone) {
+        note_probe_failure(phone.id());
+        return Err(e);
+    }
     let mut found = None;
     for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
@@ -249,10 +298,10 @@ pub fn run() -> ! {
             (Some(_), true) => PhoneState::Live,
         };
         if published != Some(state) {
-            publish_phone_state(state);
+            set_phone_state(state);
             published = Some(state);
         }
-        if std::fs::remove_file(RESET_REQUEST_FILE).is_ok() {
+        if take_reset_request() {
             eprintln!("host asked for a fresh session: resetting the phone");
             if let Some(p) = phone.take() {
                 teardown(p);
@@ -260,10 +309,21 @@ pub fn run() -> ! {
             pending.clear();
             live = false;
         }
+        if !session_wanted() {
+            // Idle: leave the phone alone.
+            if let Some(p) = phone.take() {
+                teardown(p);
+            }
+            pending.clear();
+            live = false;
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         if phone.is_none() {
             match arm(next_id, link.tx.try_clone().expect("clone host link"), msgs_tx.clone()) {
                 Ok(p) => {
                     next_id += 1;
+                    note_armed();
                     live = false;
                     // Arming takes seconds: whatever the host sent or the gadget reported
                     // meanwhile belongs to an older, already dead attempt.
@@ -311,10 +371,32 @@ pub fn run() -> ! {
                 if phone.as_ref().map(|p| p.id) == Some(id) {
                     eprintln!("phone went away");
                     phone = None;
+                    // No re-arming on its own: the session ends and Avio opens a new one.
+                    set_session_wanted(false);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => std::process::exit(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interfaces_may_be_phone;
+
+    #[test]
+    fn stick_and_keyboard_are_not_phones() {
+        assert!(!interfaces_may_be_phone([0x08].into_iter()), "mass storage stick");
+        assert!(!interfaces_may_be_phone([0x03, 0x03].into_iter()), "keyboard");
+        assert!(!interfaces_may_be_phone([0x01, 0x03].into_iter()), "headset");
+    }
+
+    #[test]
+    fn phones_stay_candidates() {
+        assert!(interfaces_may_be_phone([0x06].into_iter()), "MTP/PTP");
+        assert!(interfaces_may_be_phone([0xff, 0xff].into_iter()), "vendor specific, adb");
+        assert!(interfaces_may_be_phone([0x08, 0x06].into_iter()), "storage next to MTP");
+        assert!(interfaces_may_be_phone(std::iter::empty()), "no interfaces known");
     }
 }
