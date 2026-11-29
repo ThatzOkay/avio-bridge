@@ -6,14 +6,14 @@ The dongle only provides primitives; the protocols live in Avio.
 
 | Crate | Runs on | What |
 |---|---|---|
-| `avio-link-proto` | both | Framed control protocol: a shared key (`Pair`, then a tagged session per connection, see `auth`), system commands (identity, firmware, uptime, reboot) and Android commands (`PhoneState`, `ResetSession`, `Open`, `Data`). Includes a blocking client for Avio. |
+| `avio-link-proto` | both | Framed control protocol: a shared key (`Pair`, then a tagged session per connection, see `auth`), system commands (identity, firmware, uptime, reboot) and Android commands (`PhoneState`, `ResetSession`, `Open`, `Data`) and MFi commands (`Certificate`, `Sign`). Includes a blocking client for Avio. |
 | `avio-link-tcp` | dongle | The control server on the NCM address (`10.10.10.1:42069`, bound to that interface). Tunnels Android Auto bytes as `Data` frames and ends the session when the head unit closes or stops answering. |
 | `avio-link-web` | dongle | Status web page on `10.10.10.1:80`. |
 | `avio-bridge` | dongle | The dongle binary (no arguments): runs the Android relay, the control server and the web server, and keeps `ci_hdrc.0` in host role. |
 | `avio-bridge-core` | dongle | Shared pieces: the pipe between the relay and the control server, USB helpers. |
 | `avio-bridge-android` | dongle | Wired Android Auto relay: AOA handshake with the phone on USB-A and a raw bulk copy to the tunnel. Arms a phone only while a session is wanted, and never opens devices that cannot be phones (sticks, keyboards). |
-| `avio-bridge-carplay` | dongle | CarPlay side (MFi chip, iAP2, iPhone role switch). Skeleton only, nothing implemented and not run by `avio-bridge`. |
-| `avio-linkctl` | PC | Command line that stands in for Avio: `pair`, `firmware`, `kernel`, `uptime`, `phone`, `reset`, `data`, `reboot`. |
+| `avio-bridge-carplay` | dongle | CarPlay side. The MFi chip (`/dev/i2c-1`) is served to Avio as the `Mfi` commands `Certificate` and `Sign`; iAP2 and the iPhone role switch are not built yet. The MFi code is based on LIVI (see below). |
+| `avio-linkctl` | PC | Command line that stands in for Avio: `pair`, `firmware`, `kernel`, `uptime`, `phone`, `reset`, `data`, `mfi-cert`, `mfi-sign`, `reboot`. |
 
 Build for the dongle: `cargo build --release --target armv7-unknown-linux-musleabihf -p avio-bridge`
 (linker `arm-linux-musleabihf-gcc`, see `.cargo/config.toml`).
@@ -30,6 +30,10 @@ the dead-peer timeout (a head unit that vanishes mid-session).
 
 `udev/99-avio-link.rules` lets the logged-in user open the dongle without root (Avio installs an
 equivalent rule itself); install steps are in the file.
+
+## Credits
+
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI, GPL-3.0-or-later): the MFi coprocessor register map and timings in `avio-bridge-carplay`. LIVI's NOTICE asks that this attribution stays in the documentation and in an About screen of anything that uses its code.
 
 ## License
 

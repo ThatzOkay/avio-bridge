@@ -30,6 +30,9 @@ name = "avio-bridge-carplay"
 version = "0.1.0"
 dependencies = [
  "avio-bridge-core",
+ "avio-link-proto",
+ "heapless",
+ "libc",
 ]
 
 [[package]]

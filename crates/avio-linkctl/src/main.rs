@@ -7,6 +7,8 @@
 //! Android:    `phone` (state of the phone side), `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
 //!             tunnel and prints what the phone answers)
+//! Apple:      `mfi-cert` (the MFi chip's certificate, hex), `mfi-sign [CHALLENGE_HEX]` (a
+//!             signature over the challenge, default 20 bytes `00 01 .. 13`, hex)
 //!
 //! The key defaults to `$XDG_CONFIG_HOME/avio-link/key` (or `~/.config/avio-link/key`). Every
 //! command except `pair` authenticates first, as Avio does when the dongle is plugged in.
@@ -22,19 +24,31 @@ use avio_link_proto::{
     auth::Key,
     client::{Connection, Init},
     commands::android::{self, AndroidCommand, PhoneState},
+    commands::mfi::{self, MfiCommand},
     commands::system::{self, SystemCommand},
 };
 
 const DEFAULT_ADDR: &str = "10.10.10.1:42069";
 
 fn usage() -> ! {
-    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data");
+    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data|mfi-cert|mfi-sign [CHALLENGE_HEX]");
     exit(2);
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> ! {
     eprintln!("{what}: {e}");
     exit(1);
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
 }
 
 fn default_key_file() -> PathBuf {
@@ -49,12 +63,14 @@ fn main() {
     let mut addr = DEFAULT_ADDR.to_string();
     let mut key_file = default_key_file();
     let mut command = None;
+    let mut challenge = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => addr = args.next().unwrap_or_else(|| usage()),
             "--key" => key_file = args.next().unwrap_or_else(|| usage()).into(),
             _ if command.is_none() => command = Some(a),
+            _ if challenge.is_none() && command.as_deref() == Some("mfi-sign") => challenge = Some(a),
             _ => usage(),
         }
     }
@@ -69,7 +85,14 @@ fn main() {
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
         "data" => (0, 0),
+        "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
+        "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
+    };
+    let payload = match (command.as_str(), challenge) {
+        ("mfi-sign", Some(hex)) => from_hex(&hex).unwrap_or_else(|| fail("challenge", "not hex")),
+        ("mfi-sign", None) => (0..20).collect(),
+        _ => Vec::new(),
     };
 
     let key = match Key::load(&key_file) {
@@ -105,7 +128,7 @@ fn main() {
 
     // A command that is unknown or fails on the dongle gets no answer, so a timeout says so.
     dongle.set_timeout(Duration::from_secs(5)).ok();
-    let reply = dongle.request(cmd_type, cmd, &[]).unwrap_or_else(|e| match e.kind() {
+    let reply = dongle.request(cmd_type, cmd, &payload).unwrap_or_else(|e| match e.kind() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut => fail("request", "no answer (command unknown or failed on the dongle)"),
         _ => fail("request", e),
     });
@@ -118,6 +141,7 @@ fn main() {
         "reboot" => println!("rebooting"),
         "phone" => println!("{:?}", reply.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8)),
         "reset" => println!("ok"),
+        "mfi-cert" | "mfi-sign" => println!("{}", to_hex(&reply.payload)),
         _ => println!("{}", String::from_utf8_lossy(&reply.payload)),
     }
 }
