@@ -3,6 +3,13 @@ name: release
 on:
   push:
     branches: [main]
+  # Build and attach the binaries for an existing release tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and attach binaries to (e.g. v0.1.0)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,6 +18,7 @@ permissions:
 jobs:
   # Opens or updates the release PR (version bump + changelog); releases when it is merged.
   release-plz:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
       released: ${{ steps.release.outputs.releases_created }}
@@ -35,12 +43,12 @@ jobs:
   # Attaches the binaries to the release that was just created.
   binaries:
     needs: release-plz
-    if: needs.release-plz.outputs.released == 'true'
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release-plz.outputs.released == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-plz.outputs.tag }}
+          ref: ${{ inputs.tag || needs.release-plz.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -64,7 +72,7 @@ jobs:
       - name: Upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-plz.outputs.tag }}
+          TAG: ${{ inputs.tag || needs.release-plz.outputs.tag }}
         run: |
           cp target/armv7-unknown-linux-musleabihf/release/avio-bridge avio-bridge-armv7
           cp target/x86_64-unknown-linux-gnu/release/avio-linkctl avio-linkctl-x86_64
