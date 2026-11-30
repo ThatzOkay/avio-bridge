@@ -486,6 +486,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "iap2-csm"
+version = "0.1.0"
+
+[[package]]
+name = "iap2-link"
+version = "0.1.0"
+
+[[package]]
 name = "io-kit-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

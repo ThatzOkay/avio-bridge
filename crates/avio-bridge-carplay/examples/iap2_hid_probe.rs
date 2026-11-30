@@ -129,8 +129,16 @@ fn identification(carplay_interface: u8) -> Vec<u8> {
     put(&mut p, 9, &20u16.to_be_bytes());
     let mut ea = Vec::new();
     put(&mut ea, 0, &[1]);
-    put(&mut ea, 1, &text("nl.avio.link"));
-    put(&mut ea, 2, &[4]);
+    if std::env::var("EA_CARPLAY").is_ok() {
+        // CarPlay declared as an external accessory protocol on the USB device transport.
+        put(&mut ea, 1, &text("com.apple.carplay"));
+        put(&mut ea, 2, &[4]);
+        put(&mut ea, 3, &0u16.to_be_bytes());
+        put(&mut ea, 4, &[]);
+    } else {
+        put(&mut ea, 1, &text("nl.avio.link"));
+        put(&mut ea, 2, &[4]);
+    }
     put(&mut p, 10, &ea);
     put(&mut p, 12, &text("en"));
     put(&mut p, 13, &text("en"));
