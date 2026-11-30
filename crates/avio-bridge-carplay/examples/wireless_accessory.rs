@@ -55,7 +55,7 @@ fn main() -> std::io::Result<()> {
         log(&format!("iAP connection from {peer}"));
         let acc = acc.clone();
         thread::spawn(move || {
-            let result = session::run_wireless(fd, &acc, &mut ChipAuth, &log, &|| ());
+            let result = session::run(fd, &acc, &mut ChipAuth, &log, &|| ());
             log(&format!("session ended: {result:?}"));
         });
     }

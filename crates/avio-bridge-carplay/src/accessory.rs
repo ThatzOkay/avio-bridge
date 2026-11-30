@@ -3,7 +3,7 @@
 
 use std::{fs, io};
 
-use crate::session::{Accessory, Wifi};
+use crate::session::{Accessory, Transport, Wifi};
 
 const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 const BT_ADDRESS: &str = "/sys/class/bluetooth/hci0/address";
@@ -57,9 +57,7 @@ pub fn discover(name: &str) -> io::Result<Accessory> {
     let wlan_mac = parse_mac(&wlan_text).ok_or_else(|| invalid("Wi-Fi address"))?;
     Ok(Accessory {
         name: name.to_string(),
-        bt_mac,
-        wifi,
-        ip: link_local(wlan_mac),
+        transport: Transport::Wireless { bt_mac, wifi, ip: link_local(wlan_mac) },
         port: AIRPLAY_PORT,
         device_id: wlan_text.trim().to_string(),
         public_key: "00".into(),

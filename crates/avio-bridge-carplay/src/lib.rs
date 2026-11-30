@@ -53,6 +53,7 @@ fn execute(command: MfiCommand, payload: &[u8]) -> Result<Vec<u8>, mfi::MfiError
     match command {
         MfiCommand::Certificate => chip.certificate(),
         MfiCommand::Sign => chip.sign(payload),
+        MfiCommand::ProtocolMajor => chip.protocol_major().map(|major| vec![major]),
     }
 }
 

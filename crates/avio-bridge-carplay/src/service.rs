@@ -126,7 +126,7 @@ fn accept_iap(acc: &session::Accessory) {
         }
         log(&format!("iAP connection from {peer}"));
         set_state(CarplayState::Connected);
-        let result = session::run_wireless(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+        let result = session::run(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
         log(&format!("iAP session ended: {result:?}"));
         if WANTED.load(Ordering::Acquire) {
             set_state(CarplayState::Waiting);

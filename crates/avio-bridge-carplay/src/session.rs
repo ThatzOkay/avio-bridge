@@ -40,14 +40,35 @@ pub struct Wifi {
     pub channel: u8,
 }
 
+/// How the phone reaches the CarPlay (AirPlay) side. Everything that differs between the
+/// transports lives behind this: the iAP2 session itself is the same byte stream either way.
+/// Wired CarPlay adds a variant (USB host component in the identification, `wired_attributes`
+/// in the start message, the usbmux/lockdown stream as the descriptor) and the compiler lists
+/// the three places to fill in.
+#[derive(Clone, Debug)]
+pub enum Transport {
+    /// Bluetooth RFCOMM for iAP2, then the phone joins the dongle's Wi-Fi.
+    Wireless {
+        bt_mac: [u8; 6],
+        wifi: Wifi,
+        /// Link-local IPv6 address of the Wi-Fi interface the phone is sent to.
+        ip: String,
+    },
+}
+
+impl Transport {
+    fn ip(&self) -> &str {
+        match self {
+            Self::Wireless { ip, .. } => ip,
+        }
+    }
+}
+
 /// Everything the accessory tells the phone about itself.
 #[derive(Clone, Debug)]
 pub struct Accessory {
     pub name: String,
-    pub bt_mac: [u8; 6],
-    pub wifi: Wifi,
-    /// Link-local IPv6 address of the Wi-Fi interface the phone is sent to.
-    pub ip: String,
+    pub transport: Transport,
     pub port: u32,
     pub device_id: String,
     pub public_key: String,
@@ -96,36 +117,46 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
         serial_transport_component: vec![],
         usb_device_transport_component: vec![],
         usb_host_transport_component: vec![],
-        bluetooth_transport_component: vec![BluetoothTransportComponent {
-            id: 0,
-            name: "blue".into(),
-            supports_iap2_connection: true,
-            bluetooth_transport_mac: acc.bt_mac.to_vec(),
-        }],
+        bluetooth_transport_component: match &acc.transport {
+            Transport::Wireless { bt_mac, .. } => vec![BluetoothTransportComponent {
+                id: 0,
+                name: "blue".into(),
+                supports_iap2_connection: true,
+                bluetooth_transport_mac: bt_mac.to_vec(),
+            }],
+        },
         vehicle_information_component: None,
         vehicle_status_component: None,
         location_information_component: None,
-        wireless_car_play_transport_component: Some(WirelessCarPlayTransportComponent {
-            id: 1,
-            name: acc.wifi.ssid.clone(),
-            supports_iap2_connection: true,
-            supports_car_play: true,
-            theme_asset_identifier: None,
-        }),
+        wireless_car_play_transport_component: match &acc.transport {
+            Transport::Wireless { wifi, .. } => Some(WirelessCarPlayTransportComponent {
+                id: 1,
+                name: wifi.ssid.clone(),
+                supports_iap2_connection: true,
+                supports_car_play: true,
+                theme_asset_identifier: None,
+            }),
+        },
         route_guidance_display_component: vec![],
     }
 }
 
 fn start_session(acc: &Accessory, mutual: bool) -> CarPlayStartSession {
+    let (wired_attributes, wireless_attributes) = match &acc.transport {
+        Transport::Wireless { wifi, ip, .. } => (
+            None,
+            Some(CarPlayStartSessionWirelessAttributes {
+                wifi_ssid: Some(wifi.ssid.clone()),
+                passphrase: Some(wifi.passphrase.clone()),
+                channel: Some(wifi.channel),
+                ip_address: vec![ip.clone()],
+                security_type: None,
+            }),
+        ),
+    };
     CarPlayStartSession {
-        wired_attributes: None,
-        wireless_attributes: Some(CarPlayStartSessionWirelessAttributes {
-            wifi_ssid: Some(acc.wifi.ssid.clone()),
-            passphrase: Some(acc.wifi.passphrase.clone()),
-            channel: Some(acc.wifi.channel),
-            ip_address: vec![acc.ip.clone()],
-            security_type: None,
-        }),
+        wired_attributes,
+        wireless_attributes,
         port: Some(acc.port),
         device_identifier: Some(acc.device_id.clone()),
         public_key: Some(acc.public_key.clone()),
@@ -200,9 +231,9 @@ fn write_fd(fd: i32, buf: &[u8]) -> io::Result<usize> {
     if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
-/// Runs a wireless CarPlay accessory session until the phone goes away or it fails.
+/// Runs a CarPlay accessory session over `fd` until the phone goes away or it fails.
 /// `on_started` is called when the phone has been told to start CarPlay.
-pub fn run_wireless(
+pub fn run(
     fd: OwnedFd,
     acc: &Accessory,
     auth: &mut dyn Auth,
@@ -314,21 +345,23 @@ fn handle(
         }
         0xAA05 => log("authentication succeeded"),
         0xAA04 => return Err("the phone reports authentication failed".into()),
-        0x5702 => {
-            log("phone asks for the Wi-Fi configuration");
-            out.push(
-                AccessoryWiFiConfigurationInformation {
-                    ssid: Some(acc.wifi.ssid.clone()),
-                    passphrase: Some(acc.wifi.passphrase.clone()),
-                    security_type: AccessoryWiFiSecurityType::Wpa2OrWpa3Transition,
-                    channel: acc.wifi.channel,
-                }
-                .encode(),
-            );
-        }
+        0x5702 => match &acc.transport {
+            Transport::Wireless { wifi, .. } => {
+                log("phone asks for the Wi-Fi configuration");
+                out.push(
+                    AccessoryWiFiConfigurationInformation {
+                        ssid: Some(wifi.ssid.clone()),
+                        passphrase: Some(wifi.passphrase.clone()),
+                        security_type: AccessoryWiFiSecurityType::Wpa2OrWpa3Transition,
+                        channel: wifi.channel,
+                    }
+                    .encode(),
+                );
+            }
+        },
         0x4300 => {
             let mutual = auth.protocol_major() == 3;
-            log(&format!("CarPlayAvailability {:02x?}: sending CarPlayStartSession to {} port {}", &frame[6..], acc.ip, acc.port));
+            log(&format!("CarPlayAvailability {:02x?}: sending CarPlayStartSession to {} port {}", &frame[6..], acc.transport.ip(), acc.port));
             out.push(start_session(acc, mutual).encode());
             started();
         }
@@ -356,9 +389,11 @@ mod tests {
     fn identification_lists_fit_the_minimal_form() {
         let acc = Accessory {
             name: "Avio".into(),
-            bt_mac: [1; 6],
-            wifi: Wifi { ssid: "s".into(), passphrase: "p".into(), channel: 36 },
-            ip: "fe80::1".into(),
+            transport: Transport::Wireless {
+                bt_mac: [1; 6],
+                wifi: Wifi { ssid: "s".into(), passphrase: "p".into(), channel: 36 },
+                ip: "fe80::1".into(),
+            },
             port: 7000,
             device_id: "02:00:00:00:00:01".into(),
             public_key: "00".into(),
