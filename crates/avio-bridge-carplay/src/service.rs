@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
     sync::{
         Mutex, Once,
         atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering},
@@ -29,6 +29,11 @@ const CARPLAY_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
 const IAP_CHANNEL: u8 = 3;
 const CARPLAY_CHANNEL: u8 = 5;
 const NAME: &str = "Avio";
+/// TCP port the phone connects its event channel to, as told in the session-level SETUP.
+pub const EVENT_PORT: u16 = 7001;
+/// UDP ports named in the same reply for clock sync and the keep-alive beacon.
+pub const TIMING_PORT: u16 = 7002;
+pub const KEEP_ALIVE_PORT: u16 = 7003;
 /// Where the pair record of the wired phone lives.
 const PAIR_DIR: &str = "/etc/avio-link/pair";
 
@@ -154,7 +159,13 @@ fn start_listeners(acc: session::Accessory) {
     let iap_acc = acc.clone();
     thread::spawn(move || accept_iap(&iap_acc));
     thread::spawn(accept_carplay_channel);
-    thread::spawn(move || accept_airplay(acc.port as u16));
+    // The control port, then the ports the session-level SETUP hands out (see `carplay_airplay::setup::Ports`).
+    for port in [acc.port as u16, EVENT_PORT] {
+        thread::spawn(move || accept_airplay(port));
+    }
+    for port in [TIMING_PORT, KEEP_ALIVE_PORT] {
+        thread::spawn(move || swallow_udp(port));
+    }
 }
 
 fn accept_iap(acc: &session::Accessory) {
@@ -183,6 +194,18 @@ fn accept_carplay_channel() {
     while let Ok((fd, peer)) = listener.accept() {
         log(&format!("CarPlay channel connection from {peer}"));
         held.push(fd);
+    }
+}
+
+/// Keeps a UDP port open so the phone's datagrams to it are not answered with port-unreachable.
+fn swallow_udp(port: u16) {
+    let socket = match UdpSocket::bind(("::", port)) {
+        Ok(s) => s,
+        Err(e) => return log(&format!("UDP port {port}: {e}")),
+    };
+    let mut buf = [0u8; 2048];
+    while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+        log(&format!("udp {port}: {n} bytes from {peer}"));
     }
 }
 

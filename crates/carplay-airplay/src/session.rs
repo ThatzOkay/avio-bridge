@@ -10,14 +10,17 @@ use std::sync::Arc;
 use crate::{
     auth_setup::{self, MfiSigner},
     control_cipher::ControlCipher,
+    info::{self, Info},
     pair_setup::PairSetup,
     pair_verify::PairVerify,
     rtsp::{self, Request, Response},
+    setup::{self, Peer, Ports},
     store::{Identity, Pairings},
 };
 
 const PAIRING: &str = "application/pairing+tlv8";
 const OCTET: &str = "application/octet-stream";
+const PLIST: &str = "application/x-apple-binary-plist";
 
 /// What a [`Receiver::feed`] produced.
 #[derive(Default)]
@@ -36,6 +39,9 @@ pub struct Receiver {
     cipher: Option<ControlCipher>,
     sealed: Vec<u8>,
     plain: Vec<u8>,
+    ports: Ports,
+    peer: Option<Peer>,
+    info: Option<Info>,
 }
 
 fn status(code: u16) -> Response {
@@ -52,7 +58,8 @@ fn before_pairing(method: &str, path: &str) -> bool {
 }
 
 impl Receiver {
-    pub fn new(identity: Arc<Identity>, pairings: Arc<Pairings>) -> Self {
+    /// `ports` are the accessory ports the session-level SETUP tells the phone to use.
+    pub fn new(identity: Arc<Identity>, pairings: Arc<Pairings>, ports: Ports) -> Self {
         Self {
             identity,
             pairings,
@@ -61,7 +68,21 @@ impl Receiver {
             cipher: None,
             sealed: Vec::new(),
             plain: Vec::new(),
+            ports,
+            peer: None,
+            info: None,
         }
+    }
+
+    /// Answers `GET /info` with this declaration.
+    pub fn with_info(mut self, info: Info) -> Self {
+        self.info = Some(info);
+        self
+    }
+
+    /// What the phone said about itself in the session-level SETUP, once it has.
+    pub fn peer(&self) -> Option<&Peer> {
+        self.peer.as_ref()
     }
 
     /// True once the phone has verified the pairing and the channel is encrypted.
@@ -121,6 +142,20 @@ impl Receiver {
                     (status(500), true)
                 }
             };
+        }
+        if path.ends_with("/info")
+            && let Some(declared) = &self.info
+        {
+            return (body(PLIST, info::reply(declared)), true);
+        }
+        if request.method == "SETUP"
+            && let Ok(dict) = setup::decode(&request.body)
+            && !setup::has_streams(&dict)
+        {
+            let peer = setup::peer(&dict);
+            let reply = setup::session_reply(&peer, self.ports);
+            self.peer = Some(peer);
+            return (body(PLIST, reply), false);
         }
         (status(200), request.method == "OPTIONS")
     }

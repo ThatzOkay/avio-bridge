@@ -10,3 +10,4 @@ aes = "0.9.4"
 aws-lc-rs = "1"
 ccm = { version = "0.6.1", default-features = false, features = ["alloc"] }
 num-bigint = "0.5.1"
+plist = "1"

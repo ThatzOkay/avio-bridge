@@ -9,11 +9,13 @@
 pub mod auth_setup;
 pub mod control_cipher;
 pub mod crypto;
+pub mod info;
 pub mod pair_setup;
 pub mod pair_verify;
 pub mod rtsp;
 pub mod session;
 pub mod session_keys;
+pub mod setup;
 pub mod srp;
 pub mod store;
 pub mod tlv8;

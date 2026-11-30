@@ -26,7 +26,9 @@ use std::{
 
 use carplay_airplay::{
     auth_setup::MfiSigner,
+    info::Info,
     session::Receiver,
+    setup::Ports,
     store::{Identity, Pairings},
 };
 use avio_link_proto::{
@@ -212,6 +214,27 @@ impl MfiSigner for Chip<'_> {
     }
 }
 
+/// The dongle's TCP port for the phone's event channel; the others are UDP and not tunnelled yet.
+const EVENT_PORT: u16 = 7001;
+const AIRPLAY_PORTS: Ports = Ports { event: EVENT_PORT, timing: 7002, keep_alive: 7003 };
+
+/// What this accessory declares to the phone: a stand-in for the head unit's own description.
+fn accessory_info() -> Info {
+    Info {
+        source_version: "950.7.1".into(),
+        device_id: "AC:83:F3:15:62:F1".into(),
+        bluetooth_mac: "38:BA:B0:15:62:F1".into(),
+        name: "Avio".into(),
+        model: "Avio Link".into(),
+        manufacturer: "Avio".into(),
+        width_pixels: 800,
+        height_pixels: 480,
+        fps: 60,
+        width_physical_mm: 200,
+        audio: true,
+    }
+}
+
 /// What Avio does for wireless CarPlay: open a session and be the AirPlay receiver for the
 /// phone's connections, signing with the dongle's MFi chip.
 fn carplay(mut dongle: Connection) {
@@ -221,17 +244,26 @@ fn carplay(mut dongle: Connection) {
     let identity = Arc::new(Identity::generate());
     let pairings = Arc::new(Pairings::new());
     let mut receivers: HashMap<u16, Receiver> = HashMap::new();
+    let mut ports: HashMap<u16, u16> = HashMap::new();
     loop {
         let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
         let id = frame.id;
         match frame.kind {
             StreamKind::Open => {
-                println!("stream {id}: the phone connected");
-                receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings)));
+                let port = <[u8; 2]>::try_from(&frame.bytes[..]).map_or(0, u16::from_le_bytes);
+                println!("stream {id}: the phone connected to port {port}");
+                ports.insert(id, port);
+                if port != EVENT_PORT {
+                    receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings), AIRPLAY_PORTS).with_info(accessory_info()));
+                }
             }
             StreamKind::Close => {
                 println!("stream {id}: closed");
                 receivers.remove(&id);
+                ports.remove(&id);
+            }
+            StreamKind::Data if ports.get(&id) == Some(&EVENT_PORT) => {
+                println!("stream {id}: event channel sent {} bytes", frame.bytes.len());
             }
             StreamKind::Data => {
                 let Some(receiver) = receivers.get_mut(&id) else { continue };
@@ -242,7 +274,8 @@ fn carplay(mut dongle: Connection) {
                         }
                         for request in out.requests {
                             let text = String::from_utf8_lossy(&request.body[..request.body.len().min(200)]).into_owned();
-                            println!("stream {id}: {} {} {:?} body {} bytes {text:?}", request.method, request.path, request.headers, request.body.len());
+                            let plist = carplay_airplay::setup::decode(&request.body).map_or_else(|_| format!("{text:?}"), |d| format!("{d:?}"));
+                            println!("stream {id}: {} {} {:?} body {} bytes {plist}", request.method, request.path, request.headers, request.body.len());
                         }
                         if receiver.encrypted() {
                             println!("stream {id}: encrypted channel up");
