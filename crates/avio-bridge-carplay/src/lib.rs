@@ -20,6 +20,7 @@ use avio_link_proto::{
 
 pub mod accessory;
 pub mod mfi;
+pub mod service;
 pub mod session;
 
 /// Apple's USB vendor id; the Android bridge ignores these devices.

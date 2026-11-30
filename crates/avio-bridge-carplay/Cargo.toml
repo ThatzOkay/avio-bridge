@@ -10,6 +10,7 @@ avio-bridge-core = { path = "../avio-bridge-core" }
 avio-link-proto = { path = "../avio-link-proto" }
 heapless = "0.9.4"
 libc = "0.2"
+tokio = { version = "1", features = ["sync"] }
 nusb = "0.2.9"
 iap2-link = { path = "../iap2-link" }
 iap2-csm = { path = "../iap2-csm" }

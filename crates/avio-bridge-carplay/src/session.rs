@@ -201,7 +201,14 @@ fn write_fd(fd: i32, buf: &[u8]) -> io::Result<usize> {
 }
 
 /// Runs a wireless CarPlay accessory session until the phone goes away or it fails.
-pub fn run_wireless(fd: OwnedFd, acc: &Accessory, auth: &mut dyn Auth, log: &dyn Fn(&str)) -> Result<(), String> {
+/// `on_started` is called when the phone has been told to start CarPlay.
+pub fn run_wireless(
+    fd: OwnedFd,
+    acc: &Accessory,
+    auth: &mut dyn Auth,
+    log: &dyn Fn(&str),
+    on_started: &dyn Fn(),
+) -> Result<(), String> {
     let raw = fd.as_raw_fd();
     set_nonblocking(raw);
     let started = Instant::now();
@@ -244,7 +251,7 @@ pub fn run_wireless(fd: OwnedFd, acc: &Accessory, auth: &mut dyn Auth, log: &dyn
                 Event::Control(bytes) => {
                     frames.0.extend_from_slice(&bytes);
                     while let Some(frame) = frames.next() {
-                        handle(&frame, acc, auth, &mut cert, &mut identified_minimal, &mut outgoing, log)?;
+                        handle(&frame, acc, auth, &mut cert, &mut identified_minimal, &mut outgoing, log, on_started)?;
                     }
                 }
                 Event::Dead { reason } => {
@@ -274,6 +281,7 @@ fn handle(
     minimal: &mut bool,
     out: &mut Vec<Vec<u8>>,
     log: &dyn Fn(&str),
+    started: &dyn Fn(),
 ) -> Result<(), String> {
     let id = message_id(frame);
     match id {
@@ -322,6 +330,7 @@ fn handle(
             let mutual = auth.protocol_major() == 3;
             log(&format!("CarPlayAvailability {:02x?}: sending CarPlayStartSession to {} port {}", &frame[6..], acc.ip, acc.port));
             out.push(start_session(acc, mutual).encode());
+            started();
         }
         other => log(&format!("message {other:#06x} ({} bytes)", frame.len())),
     }
