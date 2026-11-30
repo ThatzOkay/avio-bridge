@@ -2,7 +2,7 @@ use std::{io, thread, time::Duration};
 
 use nusb::{
     Endpoint, MaybeFuture,
-    transfer::{Buffer, Bulk as BulkType, ControlIn, ControlType, In, Out, Recipient},
+    transfer::{Buffer, Bulk as BulkType, ControlIn, ControlOut, ControlType, In, Out, Recipient},
 };
 
 use crate::Bulk;
@@ -18,6 +18,7 @@ const BULK_IN: u8 = 0x85;
 /// Vendor request that asks the phone to add the extended function `NCM Control` (selector 3).
 const SELECT_FUNCTION: u8 = 0x52;
 const FUNCTION_NCM: u16 = 3;
+const SET_CURRENT: u8 = 0x40;
 const CDC_DATA_CLASS: u8 = 0x0a;
 
 fn other(message: impl Into<String>) -> io::Error {
@@ -91,6 +92,25 @@ impl NusbBulk {
         let input = interface.endpoint::<BulkType, In>(BULK_IN).map_err(io::Error::from)?;
         let ncm_interface = ncm_data_interface(&device)?;
         Ok(Self { out, input, ncm_interface, _interface: interface, _device: device })
+    }
+
+    /// Asks the phone for charge current: Apple's vendor request `0x40` with the current in mA as value and
+    /// index (what the Linux `apple-mfi-fastcharge` driver sends; 0 is trickle, 2500 the most it takes).
+    pub fn request_charge_current(&self, milliamps: u16) -> io::Result<()> {
+        self._device
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request: SET_CURRENT,
+                    value: milliamps,
+                    index: milliamps,
+                    data: &[],
+                },
+                Duration::from_secs(2),
+            )
+            .wait()
+            .map_err(|e| other(format!("charge current request: {e}")))
     }
 
     /// The CDC data interface of the NCM function in configuration 5: the number the accessory

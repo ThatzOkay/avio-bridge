@@ -208,6 +208,11 @@ impl Connection {
         self.send(carplay::COMMAND_TYPE, CarplayCommand::Close as u8, &[])
     }
 
+    /// Tells the dongle the phone's UDP timing port, so it can drive the clock sync against it.
+    pub fn start_timing(&mut self, phone_port: u16) -> io::Result<()> {
+        self.send(carplay::COMMAND_TYPE, CarplayCommand::Timing as u8, &phone_port.to_le_bytes())
+    }
+
     /// Sends bytes (or a close) of a tunnelled connection to the phone; at most
     /// [`carplay::MAX_STREAM_DATA`] bytes per call.
     pub fn send_stream(&mut self, id: u16, kind: StreamKind, bytes: &[u8]) -> io::Result<()> {

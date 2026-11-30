@@ -245,6 +245,7 @@ fn carplay(mut dongle: Connection) {
     let pairings = Arc::new(Pairings::new());
     let mut receivers: HashMap<u16, Receiver> = HashMap::new();
     let mut ports: HashMap<u16, u16> = HashMap::new();
+    let mut timed: std::collections::HashSet<u16> = std::collections::HashSet::new();
     loop {
         let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
         let id = frame.id;
@@ -276,6 +277,10 @@ fn carplay(mut dongle: Connection) {
                             let text = String::from_utf8_lossy(&request.body[..request.body.len().min(200)]).into_owned();
                             let plist = carplay_airplay::setup::decode(&request.body).map_or_else(|_| format!("{text:?}"), |d| format!("{d:?}"));
                             println!("stream {id}: {} {} {:?} body {} bytes {plist}", request.method, request.path, request.headers, request.body.len());
+                        }
+                        if let Some(peer) = receiver.peer().filter(|p| p.timing_port > 0 && timed.insert(id)) {
+                            println!("stream {id}: phone timing port {}", peer.timing_port);
+                            dongle.start_timing(peer.timing_port).unwrap_or_else(|e| fail("timing", e));
                         }
                         if receiver.encrypted() {
                             println!("stream {id}: encrypted channel up");

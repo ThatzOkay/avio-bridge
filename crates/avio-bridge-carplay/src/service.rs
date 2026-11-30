@@ -10,15 +10,16 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
-    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
+    net::{Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     sync::{
-        Mutex, Once,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering},
     },
     thread,
 };
 
 use avio_bridge_bt::{rfcomm::Listener, sdp};
+use carplay_airplay::timing::TimingClock;
 use avio_link_proto::commands::carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind};
 use tokio::sync::mpsc::Sender;
 
@@ -45,6 +46,13 @@ static OUT: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
 static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
 /// A second handle on the wired session's stream, to end the session from [`close`].
 static WIRED: Mutex<Option<OwnedFd>> = Mutex::new(None);
+/// The phone's address on the AirPlay control connection, where its timing port lives.
+static TIMING_SOCKET: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
+static PHONE: Mutex<Option<SocketAddrV6>> = Mutex::new(None);
+/// The clock of the running session, answered on [`TIMING_PORT`] and driven against the phone's timing port.
+static CLOCK: Mutex<Option<Arc<Mutex<TimingClock>>>> = Mutex::new(None);
+/// Counts timing runs, so an older run's request loop ends when a newer one starts or the session closes.
+static TIMING_RUN: AtomicU16 = AtomicU16::new(0);
 /// Write halves of the tunnelled connections.
 static STREAMS: Mutex<Option<HashMap<u16, TcpStream>>> = Mutex::new(None);
 
@@ -96,6 +104,7 @@ pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
 /// Ends the session: drops the Bluetooth records and every tunnelled connection.
 pub fn close() {
     WANTED.store(false, Ordering::Release);
+    TIMING_RUN.fetch_add(1, Ordering::AcqRel);
     RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(fd) = WIRED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         // SAFETY: shutdown on a descriptor we own; the session and the pump see end of stream and release the USB interface.
@@ -163,9 +172,8 @@ fn start_listeners(acc: session::Accessory) {
     for port in [acc.port as u16, EVENT_PORT] {
         thread::spawn(move || accept_airplay(port));
     }
-    for port in [TIMING_PORT, KEEP_ALIVE_PORT] {
-        thread::spawn(move || swallow_udp(port));
-    }
+    thread::spawn(answer_timing);
+    thread::spawn(|| swallow_udp(KEEP_ALIVE_PORT));
 }
 
 fn accept_iap(acc: &session::Accessory) {
@@ -197,6 +205,43 @@ fn accept_carplay_channel() {
     }
 }
 
+/// Answers the phone's timing requests on [`TIMING_PORT`]; the same socket carries our own requests.
+fn answer_timing() {
+    let socket = match UdpSocket::bind(("::", TIMING_PORT)) {
+        Ok(s) => Arc::new(s),
+        Err(e) => return log(&format!("timing port {TIMING_PORT}: {e}")),
+    };
+    *TIMING_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&socket));
+    let mut buf = [0u8; 512];
+    while let Ok((n, from)) = socket.recv_from(&mut buf) {
+        let Some(clock) = CLOCK.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
+        let reply = clock.lock().unwrap_or_else(|e| e.into_inner()).on_packet(&buf[..n]);
+        if let Some(reply) = reply {
+            let _ = socket.send_to(&reply, from);
+        }
+    }
+}
+
+/// Drives the clock sync against the phone's timing port: one request a second while the session lives.
+pub fn start_timing(phone_port: u16) {
+    let Some(mut phone) = *PHONE.lock().unwrap_or_else(|e| e.into_inner()) else { return log("timing: no phone address yet") };
+    let Some(socket) = TIMING_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return log("timing: no timing socket") };
+    phone.set_port(phone_port);
+    let clock = Arc::new(Mutex::new(TimingClock::new()));
+    *CLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&clock));
+    let run = TIMING_RUN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    log(&format!("timing: driving clock sync to {phone}"));
+    thread::spawn(move || {
+        while WANTED.load(Ordering::Acquire) && TIMING_RUN.load(Ordering::Acquire) == run {
+            let packet = clock.lock().unwrap_or_else(|e| e.into_inner()).request();
+            if socket.send_to(&packet, SocketAddr::V6(phone)).is_err() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+}
+
 /// Keeps a UDP port open so the phone's datagrams to it are not answered with port-unreachable.
 fn swallow_udp(port: u16) {
     let socket = match UdpSocket::bind(("::", port)) {
@@ -220,6 +265,11 @@ fn accept_airplay(port: u16) {
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         log(&format!("AirPlay connection {id} from {peer}"));
+        if port != EVENT_PORT
+            && let SocketAddr::V6(v6) = peer
+        {
+            *PHONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v6);
+        }
         let _ = socket.set_nodelay(true);
         let Ok(mut reader) = socket.try_clone() else { continue };
         streams(|s| s.insert(id, socket));
@@ -259,5 +309,9 @@ impl avio_link_tcp::CarplayService for Control {
 
     fn from_avio(&self, payload: &[u8]) {
         from_avio(payload);
+    }
+
+    fn start_timing(&self, phone_port: u16) {
+        start_timing(phone_port);
     }
 }

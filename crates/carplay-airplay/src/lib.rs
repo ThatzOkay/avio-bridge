@@ -18,4 +18,5 @@ pub mod session_keys;
 pub mod setup;
 pub mod srp;
 pub mod store;
+pub mod timing;
 pub mod tlv8;

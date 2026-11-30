@@ -107,6 +107,7 @@ dependencies = [
  "avio-link-proto",
  "avio-link-tcp",
  "avio-usbmux",
+ "carplay-airplay",
  "heapless",
  "iap2-csm",
  "iap2-link",

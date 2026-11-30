@@ -77,6 +77,8 @@ pub trait CarplayService: Send + Sync + 'static {
     fn state(&self) -> CarplayState;
     /// A `Stream` payload from Avio.
     fn from_avio(&self, payload: &[u8]);
+    /// Avio gives the phone's UDP timing port; the dongle drives the clock sync against it.
+    fn start_timing(&self, phone_port: u16);
 }
 
 pub struct TcpServer {
@@ -189,6 +191,7 @@ enum Outcome {
     CarplayState,
     CarplayClose,
     CarplayStream(Vec<u8>),
+    CarplayTiming(u16),
     Close,
 }
 
@@ -261,6 +264,12 @@ impl Auth {
                 Ok(CarplayCommand::Close) => return Outcome::CarplayClose,
                 Ok(CarplayCommand::Stream) => return Outcome::CarplayStream(message.payload.to_vec()),
                 Ok(CarplayCommand::State) => return Outcome::CarplayState,
+                Ok(CarplayCommand::Timing) => {
+                    return match <[u8; 2]>::try_from(&message.payload[..]) {
+                        Ok(port) => Outcome::CarplayTiming(u16::from_le_bytes(port)),
+                        Err(_) => Outcome::Answer(None),
+                    };
+                }
                 Err(()) => return Outcome::Answer(None),
             }
         }
@@ -481,6 +490,12 @@ impl TcpServer {
                             // Frames before `Open` belong to no session.
                             if let Some(service) = carplay.as_ref().filter(|_| carplay_open) {
                                 service.from_avio(&payload);
+                            }
+                            continue;
+                        }
+                        Outcome::CarplayTiming(port) => {
+                            if let Some(service) = carplay.as_ref().filter(|_| carplay_open) {
+                                service.start_timing(port);
                             }
                             continue;
                         }
