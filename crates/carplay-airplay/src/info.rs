@@ -18,6 +18,8 @@ const FEATURES: u64 = 0x61_5653_aee2;
 /// The audio capability bits, cleared to advertise neither audio source nor sink.
 const AUDIO_FEATURES: u64 = 0x100_0454_0a00;
 
+/// `appearanceSetting`: 0 follows the accessory (day), the value LIVI starts from.
+const APPEARANCE_SETTING: u64 = 0;
 const RESOURCE_SCREEN: u64 = 1;
 const RESOURCE_AUDIO: u64 = 2;
 const TRANSFER_TAKE: u64 = 1;
@@ -123,6 +125,15 @@ fn display(info: &Info) -> Value {
     d.insert("heightPhysical".into(), uint(height_mm.into()));
     d.insert("features".into(), uint(DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH | DISPLAY_FEATURE_KNOBS));
     d.insert("primaryInputDevice".into(), uint(PRIMARY_INPUT_KNOBS));
+    // The phone offers `cornerMasks` and `viewAreas`, and expects the display to say how it is themed.
+    d.insert("cornerMasks".into(), false.into());
+    d.insert("adjacentViewAreas".into(), Value::Array(Vec::new()));
+    for key in ["uiAppearanceMode", "mapAppearanceMode"] {
+        d.insert(key.into(), uint(0));
+    }
+    for key in ["uiAppearanceSetting", "mapAppearanceSetting"] {
+        d.insert(key.into(), uint(APPEARANCE_SETTING));
+    }
     Value::Dictionary(d)
 }
 
@@ -229,6 +240,7 @@ pub fn reply(info: &Info) -> Vec<u8> {
     d.insert("deviceID".into(), info.device_id.clone().into());
     d.insert("bluetoothIDs".into(), Value::Array(vec![info.bluetooth_mac.clone().into()]));
     d.insert("name".into(), info.name.clone().into());
+    d.insert("nightMode".into(), false.into());
     d.insert("rightHandDrive".into(), false.into());
     d.insert("keepAliveLowPower".into(), true.into());
     d.insert("keepAliveSendStatsAsBody".into(), false.into());
