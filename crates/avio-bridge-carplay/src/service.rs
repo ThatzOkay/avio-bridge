@@ -175,3 +175,24 @@ fn accept_airplay(port: u16) {
         });
     }
 }
+
+/// The service as the control server drives it.
+pub struct Control;
+
+impl avio_link_tcp::CarplayService for Control {
+    fn open(&self, out: Sender<Vec<u8>>) -> Option<CarplayState> {
+        open(out).inspect_err(|e| log(&format!("open: {e}"))).ok()
+    }
+
+    fn close(&self) {
+        close();
+    }
+
+    fn state(&self) -> CarplayState {
+        state()
+    }
+
+    fn from_avio(&self, payload: &[u8]) {
+        from_avio(payload);
+    }
+}

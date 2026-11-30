@@ -41,6 +41,7 @@ async fn main() {
     let tcp_server = avio_link_tcp::new_tcp_server("10.10.10.1:42069", key_file, interface.as_deref())
         .await
         .and_then(|server| server.with_phone_link(phone_link))
+        .map(|server| server.with_carplay(avio_bridge_carplay::service::Control))
         .unwrap_or_else(|e| {
             eprintln!("tcp server: {e}");
             std::process::exit(1);
