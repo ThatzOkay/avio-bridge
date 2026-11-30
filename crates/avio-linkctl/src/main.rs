@@ -25,12 +25,13 @@ use std::{
 };
 
 use carplay_airplay::{
+    audio::{Codec as AudioCodec, RtpOpener, format_of},
     auth_setup::MfiSigner,
     events::{Contact, EventChannel},
     info::Info,
     screen::{AnnexB, Codec, ScreenSink, ScreenStream},
     session::Receiver,
-    setup::Ports,
+    setup::{self, Ports},
     store::{Identity, Pairings},
 };
 use avio_link_proto::{
@@ -270,6 +271,57 @@ impl Drop for GstWindow {
     }
 }
 
+/// Plays one audio stream in GStreamer: the unsealed RTP, framed as RFC 4571 for `rtpstreamdepay`.
+struct AudioPlayer {
+    child: std::process::Child,
+    opener: RtpOpener,
+    packets: u64,
+}
+
+impl AudioPlayer {
+    fn start(stream: &carplay_airplay::session::AudioStream) -> Result<Self, String> {
+        let format = format_of(stream.format).ok_or_else(|| format!("audio format 0x{:x} is not known", stream.format))?;
+        let (depay, decode, clock) = match format.codec {
+            AudioCodec::Pcm => ("encoding-name=L16", "rtpL16depay", format.rate),
+            AudioCodec::Opus => ("encoding-name=OPUS", "rtpopusdepay ! opusdec", 48000),
+            AudioCodec::AacLc => return Err("AAC-LC audio is not played yet".into()),
+        };
+        let pipeline = format!(
+            "fdsrc fd=0 ! application/x-rtp-stream,media=audio,clock-rate={clock},{depay},channels={},payload={} ! rtpstreamdepay ! {decode} ! audioconvert ! audioresample ! autoaudiosink sync=false",
+            format.channels, stream.kind
+        );
+        println!("audio: {:?} {} Hz, {} ch ({}), gst: {pipeline}", format.codec, format.rate, format.channels, stream.audio_type);
+        let args: Vec<&str> = std::iter::once("-q").chain(pipeline.split_whitespace()).collect();
+        let child = std::process::Command::new("gst-launch-1.0")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("gst-launch-1.0: {e}"))?;
+        Ok(Self { child, opener: RtpOpener::new(stream.key), packets: 0 })
+    }
+
+    fn push(&mut self, packet: &[u8]) {
+        let Some(rtp) = self.opener.open(packet) else {
+            eprintln!("[audio] packet failed authentication");
+            return;
+        };
+        self.packets += 1;
+        if self.packets % 500 == 1 {
+            println!("audio: packet {} ({} bytes)", self.packets, rtp.len());
+        }
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = stdin.write_all(&(rtp.len() as u16).to_be_bytes());
+            let _ = stdin.write_all(&rtp);
+        }
+    }
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
 /// What this accessory declares to the phone: a stand-in for the head unit's own description.
 fn accessory_info() -> Info {
     Info {
@@ -299,6 +351,7 @@ fn carplay(mut dongle: Connection) {
     let mut ports: HashMap<u16, u16> = HashMap::new();
     let mut timed: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut screens: HashMap<u16, ScreenStream<GstWindow>> = HashMap::new();
+    let mut audio: HashMap<u16, AudioPlayer> = HashMap::new();
     let mut events: HashMap<u16, (EventChannel, std::time::Instant)> = HashMap::new();
     // `AVIO_TAP=x,y` (fractions of the screen) taps once, a few seconds after the event channel is up.
     let mut tap: Option<(f64, f64)> = std::env::var("AVIO_TAP").ok().and_then(|t| {
@@ -337,6 +390,14 @@ fn carplay(mut dongle: Connection) {
                         (None, _) => println!("stream {id}: the screen port without a screen SETUP"),
                         (_, Err(e)) => println!("stream {id}: gst-launch-1.0: {e}"),
                     }
+                } else if (setup::AUDIO_DATA_BASE..setup::AUDIO_DATA_BASE + 3).contains(&port) {
+                    match receivers.values().flat_map(|r| r.audio_streams()).find(|a| a.data_port == port).map(AudioPlayer::start) {
+                        Some(Ok(player)) => {
+                            audio.insert(id, player);
+                        }
+                        Some(Err(e)) => println!("stream {id}: {e}"),
+                        None => println!("stream {id}: audio port {port} without an audio SETUP"),
+                    }
                 } else if port == EVENT_PORT {
                     match receivers.values().find_map(Receiver::shared_secret) {
                         Some(shared) => {
@@ -353,6 +414,7 @@ fn carplay(mut dongle: Connection) {
                 receivers.remove(&id);
                 screens.remove(&id);
                 events.remove(&id);
+                audio.remove(&id);
                 ports.remove(&id);
             }
             StreamKind::Data if screens.contains_key(&id) => {
@@ -361,6 +423,11 @@ fn carplay(mut dongle: Connection) {
                 {
                     println!("stream {id}: implausible screen message {e:?}");
                     screens.remove(&id);
+                }
+            }
+            StreamKind::Data if audio.contains_key(&id) => {
+                if let Some(player) = audio.get_mut(&id) {
+                    player.push(&frame.bytes);
                 }
             }
             StreamKind::Data if events.contains_key(&id) => {

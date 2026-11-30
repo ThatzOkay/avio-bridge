@@ -64,12 +64,29 @@ pub fn peer(dict: &Dictionary) -> Peer {
 }
 
 pub const STREAM_MAIN_SCREEN: u64 = 110;
+pub const STREAM_MAIN_AUDIO: u64 = 100;
+pub const STREAM_ALT_AUDIO: u64 = 101;
+pub const STREAM_MAIN_HIGH_AUDIO: u64 = 102;
+
+/// UDP ports of the audio streams: the data port of stream type 100 + n is `AUDIO_DATA_BASE + n`, its
+/// control port `AUDIO_CONTROL_BASE + n`.
+pub const AUDIO_DATA_BASE: u16 = 7011;
+pub const AUDIO_CONTROL_BASE: u16 = 7021;
+
+/// The data and control port of an audio stream type.
+pub fn audio_ports(kind: u64) -> Option<(u16, u16)> {
+    let n = u16::try_from(kind.checked_sub(STREAM_MAIN_AUDIO).filter(|n| *n <= 2)?).ok()?;
+    Some((AUDIO_DATA_BASE + n, AUDIO_CONTROL_BASE + n))
+}
 
 /// One entry of the stream-level SETUP: its type and the id its keys derive from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamRequest {
     pub kind: u64,
     pub connection_id: String,
+    /// The audio format bit the phone picked, for an audio stream.
+    pub audio_format: u64,
+    pub audio_type: String,
 }
 
 fn id_text(value: Option<&Value>) -> String {
@@ -89,18 +106,23 @@ pub fn stream_requests(dict: &Dictionary) -> Vec<StreamRequest> {
         .map(|s| StreamRequest {
             kind: s.get("type").and_then(Value::as_unsigned_integer).unwrap_or(0),
             connection_id: id_text(s.get("streamConnectionID")),
+            audio_format: s.get("audioFormat").and_then(Value::as_unsigned_integer).unwrap_or(0),
+            audio_type: s.get("audioType").and_then(Value::as_string).unwrap_or("media").to_string(),
         })
         .collect()
 }
 
-/// The answer to a stream-level SETUP: the data port of each stream we take.
-pub fn streams_reply(accepted: &[(u64, u16)]) -> Vec<u8> {
+/// The answer to a stream-level SETUP: the data port of each stream we take and, for audio, its control port.
+pub fn streams_reply(accepted: &[(u64, u16, Option<u16>)]) -> Vec<u8> {
     let entries = accepted
         .iter()
-        .map(|&(kind, port)| {
+        .map(|&(kind, port, control)| {
             let mut d = Dictionary::new();
             d.insert("type".into(), Value::Integer(kind.into()));
             d.insert("dataPort".into(), Value::Integer(u64::from(port).into()));
+            if let Some(control) = control {
+                d.insert("controlPort".into(), Value::Integer(u64::from(control).into()));
+            }
             Value::Dictionary(d)
         })
         .collect();
@@ -178,8 +200,11 @@ mod tests {
         let mut d = Dictionary::new();
         d.insert("streams".into(), Value::Array(vec![Value::Dictionary(stream)]));
         let requests = stream_requests(&decode(&encode(d)).unwrap());
-        assert_eq!(requests, vec![StreamRequest { kind: 110, connection_id: "5557555946782149843".into() }]);
-        let reply = decode(&streams_reply(&[(110, 7010)])).unwrap();
+        assert_eq!(
+            requests,
+            vec![StreamRequest { kind: 110, connection_id: "5557555946782149843".into(), audio_format: 0, audio_type: "media".into() }]
+        );
+        let reply = decode(&streams_reply(&[(110, 7010, None), (100, 7011, Some(7021))])).unwrap();
         let first = reply["streams"].as_array().unwrap()[0].as_dictionary().unwrap();
         assert_eq!(first["dataPort"].as_unsigned_integer(), Some(7010));
     }

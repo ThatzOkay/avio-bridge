@@ -19,7 +19,7 @@ use std::{
 };
 
 use avio_bridge_bt::{rfcomm::Listener, sdp};
-use carplay_airplay::timing::TimingClock;
+use carplay_airplay::{setup, timing::TimingClock};
 use avio_link_proto::commands::carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind};
 use tokio::sync::mpsc::Sender;
 
@@ -37,6 +37,9 @@ pub const SCREEN_PORT: u16 = 7010;
 /// UDP ports named in the same reply for clock sync and the keep-alive beacon.
 pub const TIMING_PORT: u16 = 7002;
 pub const KEEP_ALIVE_PORT: u16 = 7003;
+/// UDP ports of the audio streams' RTP and of their control channel, as told in the stream SETUP.
+const AUDIO_DATA_PORTS: [u16; 3] = [setup::AUDIO_DATA_BASE, setup::AUDIO_DATA_BASE + 1, setup::AUDIO_DATA_BASE + 2];
+const AUDIO_CONTROL_PORTS: [u16; 3] = [setup::AUDIO_CONTROL_BASE, setup::AUDIO_CONTROL_BASE + 1, setup::AUDIO_CONTROL_BASE + 2];
 /// Where the pair record of the wired phone lives.
 const PAIR_DIR: &str = "/etc/avio-link/pair";
 
@@ -55,6 +58,8 @@ static PHONE: Mutex<Option<SocketAddrV6>> = Mutex::new(None);
 static CLOCK: Mutex<Option<Arc<Mutex<TimingClock>>>> = Mutex::new(None);
 /// Counts timing runs, so an older run's request loop ends when a newer one starts or the session closes.
 static TIMING_RUN: AtomicU16 = AtomicU16::new(0);
+/// The tunnel stream id of each audio port that has had a datagram this session.
+static AUDIO_STREAMS: Mutex<Option<HashMap<u16, u16>>> = Mutex::new(None);
 /// Write halves of the tunnelled connections.
 static STREAMS: Mutex<Option<HashMap<u16, TcpStream>>> = Mutex::new(None);
 
@@ -113,6 +118,7 @@ pub fn close() {
         unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
     }
     *OUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    AUDIO_STREAMS.lock().unwrap_or_else(|e| e.into_inner()).take();
     for (_, stream) in streams(std::mem::take) {
         let _ = stream.shutdown(Shutdown::Both);
     }
@@ -176,6 +182,12 @@ fn start_listeners(acc: session::Accessory) {
     }
     thread::spawn(answer_timing);
     thread::spawn(|| swallow_udp(KEEP_ALIVE_PORT));
+    for port in AUDIO_DATA_PORTS {
+        thread::spawn(move || forward_udp(port));
+    }
+    for port in AUDIO_CONTROL_PORTS {
+        thread::spawn(move || swallow_udp(port));
+    }
 }
 
 fn accept_iap(acc: &session::Accessory) {
@@ -253,6 +265,37 @@ fn swallow_udp(port: u16) {
     let mut buf = [0u8; 2048];
     while let Ok((n, peer)) = socket.recv_from(&mut buf) {
         log(&format!("udp {port}: {n} bytes from {peer}"));
+    }
+}
+
+/// Hands the datagrams of a UDP port to Avio as the data of one tunnelled stream, opened by the first one.
+fn forward_udp(port: u16) {
+    let socket = match UdpSocket::bind(("::", port)) {
+        Ok(s) => s,
+        Err(e) => return log(&format!("UDP port {port}: {e}")),
+    };
+    let mut buf = [0u8; 2048];
+    while let Ok((n, _)) = socket.recv_from(&mut buf) {
+        if !WANTED.load(Ordering::Acquire) || n > MAX_STREAM_DATA {
+            continue;
+        }
+        let (id, fresh) = {
+            let mut map = AUDIO_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(HashMap::new);
+            match map.get(&port) {
+                Some(id) => (*id, false),
+                None => {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    map.insert(port, id);
+                    (id, true)
+                }
+            }
+        };
+        if fresh {
+            log(&format!("udp {port}: first datagram, stream {id}"));
+            to_avio(&Stream { id, kind: StreamKind::Open, bytes: &port.to_le_bytes() });
+        }
+        to_avio(&Stream { id, kind: StreamKind::Data, bytes: &buf[..n] });
     }
 }
 

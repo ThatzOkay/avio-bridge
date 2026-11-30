@@ -32,6 +32,17 @@ pub struct Output {
     pub requests: Vec<Request>,
 }
 
+/// An audio stream the phone set up: its RTP arrives on the UDP `data_port`, sealed under `key`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioStream {
+    pub kind: u64,
+    pub key: [u8; 32],
+    /// The audio format bit the phone chose.
+    pub format: u64,
+    pub audio_type: String,
+    pub data_port: u16,
+}
+
 pub struct Receiver {
     identity: Arc<Identity>,
     pairings: Arc<Pairings>,
@@ -44,6 +55,7 @@ pub struct Receiver {
     peer: Option<Peer>,
     info: Option<Info>,
     screen_key: Option<[u8; 32]>,
+    audio: Vec<AudioStream>,
 }
 
 fn status(code: u16) -> Response {
@@ -74,6 +86,7 @@ impl Receiver {
             peer: None,
             info: None,
             screen_key: None,
+            audio: Vec::new(),
         }
     }
 
@@ -84,6 +97,11 @@ impl Receiver {
     }
 
     /// The key the screen stream's frames are sealed with, once the phone asked for the screen.
+    /// The audio streams the phone has set up.
+    pub fn audio_streams(&self) -> &[AudioStream] {
+        &self.audio
+    }
+
     pub fn screen_key(&self) -> Option<[u8; 32]> {
         self.screen_key
     }
@@ -171,7 +189,20 @@ impl Receiver {
                     && let Some(shared) = self.verify.shared_secret()
                 {
                     self.screen_key = Some(session_keys::data_stream(&shared, &stream.connection_id, session_keys::DATA_OUT));
-                    accepted.push((stream.kind, self.ports.screen));
+                    accepted.push((stream.kind, self.ports.screen, None));
+                }
+                if let Some((data, control)) = setup::audio_ports(stream.kind)
+                    && let Some(shared) = self.verify.shared_secret()
+                {
+                    self.audio.retain(|a| a.kind != stream.kind);
+                    self.audio.push(AudioStream {
+                        kind: stream.kind,
+                        key: session_keys::data_stream(&shared, &stream.connection_id, session_keys::DATA_OUT),
+                        format: stream.audio_format,
+                        audio_type: stream.audio_type.clone(),
+                        data_port: data,
+                    });
+                    accepted.push((stream.kind, data, Some(control)));
                 }
             }
             return (body(PLIST, setup::streams_reply(&accepted)), false);

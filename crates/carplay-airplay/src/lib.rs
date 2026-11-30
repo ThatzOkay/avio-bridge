@@ -6,6 +6,7 @@
 //! (https://github.com/f-io/LIVI, GPL-3.0-or-later, Copyright 2025-2026 Lasse Heitgres).
 //! Based on LIVI by Lasse Heitgres.
 
+pub mod audio;
 pub mod auth_setup;
 pub mod control_cipher;
 pub mod crypto;
