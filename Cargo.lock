@@ -26,12 +26,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "avio-bridge-bt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "avio-bridge-carplay"
 version = "0.1.0"
 dependencies = [
+ "avio-bridge-bt",
  "avio-bridge-core",
  "avio-link-proto",
  "heapless",
+ "iap2-csm",
+ "iap2-link",
  "libc",
  "nusb",
 ]

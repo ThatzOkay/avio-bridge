@@ -11,3 +11,6 @@ avio-link-proto = { path = "../avio-link-proto" }
 heapless = "0.9.4"
 libc = "0.2"
 nusb = "0.2.9"
+iap2-link = { path = "../iap2-link" }
+iap2-csm = { path = "../iap2-csm" }
+avio-bridge-bt = { path = "../avio-bridge-bt" }
