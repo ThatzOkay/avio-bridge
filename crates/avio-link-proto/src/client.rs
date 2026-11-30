@@ -24,6 +24,7 @@ use crate::{
     auth::{AuthError, Key, SEC_NONE, Session, random_nonce},
     commands::{
         android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneState},
+        carplay::{self, CarplayCommand, CarplayState, Stream, StreamKind},
         system::{COMMAND_TYPE, SystemCommand},
     },
     payload_len,
@@ -160,6 +161,53 @@ impl Connection {
             DataReader { stream: self.stream, session: session.clone(), pending: Vec::new(), at: 0 },
             DataWriter { stream: writer, session },
         ))
+    }
+}
+
+/// One frame of a tunnelled CarPlay connection, as received (see [`Connection::recv_stream`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFrame {
+    pub id: u16,
+    pub kind: StreamKind,
+    pub bytes: Vec<u8>,
+}
+
+impl Connection {
+    /// Starts a wireless CarPlay session: the dongle begins to accept the phone. Returns the
+    /// state it is in; the phone's connections then arrive through [`recv_stream`](Self::recv_stream).
+    pub fn open_carplay(&mut self) -> io::Result<CarplayState> {
+        let answer = self.request(carplay::COMMAND_TYPE, CarplayCommand::Open as u8, &[])?;
+        Ok(answer.payload.first().copied().map_or(CarplayState::Idle, CarplayState::from_u8))
+    }
+
+    pub fn carplay_state(&mut self) -> io::Result<CarplayState> {
+        let answer = self.request(carplay::COMMAND_TYPE, CarplayCommand::State as u8, &[])?;
+        Ok(answer.payload.first().copied().map_or(CarplayState::Idle, CarplayState::from_u8))
+    }
+
+    /// Ends the session. Frames already on their way may still arrive.
+    pub fn close_carplay(&mut self) -> io::Result<()> {
+        self.send(carplay::COMMAND_TYPE, CarplayCommand::Close as u8, &[])
+    }
+
+    /// Sends bytes (or a close) of a tunnelled connection to the phone; at most
+    /// [`carplay::MAX_STREAM_DATA`] bytes per call.
+    pub fn send_stream(&mut self, id: u16, kind: StreamKind, bytes: &[u8]) -> io::Result<()> {
+        self.send(carplay::COMMAND_TYPE, CarplayCommand::Stream as u8, &Stream { id, kind, bytes }.encode())
+    }
+
+    /// Waits for the next frame of a tunnelled connection; other frames are skipped. Subject
+    /// to the read timeout ([`set_timeout`](Self::set_timeout)).
+    pub fn recv_stream(&mut self) -> io::Result<StreamFrame> {
+        loop {
+            let message = self.recv()?;
+            if (message.cmd_type, message.cmd) != (carplay::COMMAND_TYPE, CarplayCommand::Stream as u8) {
+                continue;
+            }
+            if let Some(s) = Stream::decode(&message.payload) {
+                return Ok(StreamFrame { id: s.id, kind: s.kind, bytes: s.bytes.to_vec() });
+            }
+        }
     }
 }
 

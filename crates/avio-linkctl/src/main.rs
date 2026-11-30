@@ -7,6 +7,8 @@
 //! Android:    `phone` (state of the phone side), `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
 //!             tunnel and prints what the phone answers)
+//! CarPlay:    `carplay` (starts a wireless session and prints the phone's connections and what
+//!             it sends through the tunnel until interrupted; answers nothing)
 //! Apple:      `mfi-cert` (the MFi chip's certificate, hex), `mfi-sign [CHALLENGE_HEX]` (a
 //!             signature over the challenge, default 20 bytes `00 01 .. 13`, hex)
 //!
@@ -31,7 +33,7 @@ use avio_link_proto::{
 const DEFAULT_ADDR: &str = "10.10.10.1:42069";
 
 fn usage() -> ! {
-    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data|mfi-cert|mfi-sign [CHALLENGE_HEX]");
+    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data|carplay|mfi-cert|mfi-sign [CHALLENGE_HEX]");
     exit(2);
 }
 
@@ -84,7 +86,7 @@ fn main() {
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
-        "data" => (0, 0),
+        "data" | "carplay" => (0, 0),
         "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
         "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
@@ -124,6 +126,9 @@ fn main() {
 
     if command == "data" {
         return data(dongle);
+    }
+    if command == "carplay" {
+        return carplay(dongle);
     }
 
     // A command that is unknown or fails on the dongle gets no answer, so a timeout says so.
@@ -173,4 +178,16 @@ fn data(mut dongle: Connection) {
         println!("no answer within 5 s");
     }
     exit(0);
+}
+
+/// What Avio does for wireless CarPlay: open a session and take the phone's connections.
+fn carplay(mut dongle: Connection) {
+    let state = dongle.open_carplay().unwrap_or_else(|e| fail("open", e));
+    println!("session: {state:?}; connect the phone over Bluetooth");
+    dongle.set_timeout(Duration::from_secs(3600)).ok();
+    loop {
+        let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
+        let text = String::from_utf8_lossy(&frame.bytes[..frame.bytes.len().min(300)]);
+        println!("stream {} {:?} {} bytes {text:?}", frame.id, frame.kind, frame.bytes.len());
+    }
 }
