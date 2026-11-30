@@ -80,6 +80,105 @@ fn control(id: u16, params: &[(u16, &[u8])]) -> Vec<u8> {
     out
 }
 
+fn put(out: &mut Vec<u8>, pid: u16, value: &[u8]) {
+    out.extend_from_slice(&((value.len() + 4) as u16).to_be_bytes());
+    out.extend_from_slice(&pid.to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn text(value: &str) -> Vec<u8> {
+    let mut v = value.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+fn ids(messages: &[u16]) -> Vec<u8> {
+    messages.iter().flat_map(|m| m.to_be_bytes()).collect()
+}
+
+// Message ids the accessory sends / receives, as LIVI announces them for a wired session.
+const SENT: &[u16] = &[
+    0xA101, 0x5703, 0x5000, 0x5002, 0x5003, 0x5200, 0x5203, 0xFFFB, 0xAE00, 0xAE02, 0x4157, 0x4159, 0x4154, 0x4156,
+    0x4301, 0xAE03,
+];
+const RECEIVED: &[u16] = &[
+    0xEA00, 0xEA01, 0xA100, 0xA102, 0x4E0D, 0x4E0E, 0x5702, 0x5001, 0x5201, 0x5202, 0x5204, 0xFFFA, 0xFFFC, 0xAE01,
+    0x4158, 0x4155, 0x4E0B, 0x4300,
+];
+
+/// IdentificationInformation (0x1D01) for a USB host accessory that supports CarPlay. Field
+/// layout from LIVI's iap2-csm / livi-helper-stack (GPL-3.0-or-later, Lasse Heitgres); the
+/// vehicle, status, location and route guidance components are left out.
+fn identification(carplay_interface: u8) -> Vec<u8> {
+    let mut p = Vec::new();
+    put(&mut p, 0, &text("Avio Link"));
+    put(&mut p, 1, &text("cpc200-cp2a"));
+    put(&mut p, 2, &text("Avio"));
+    put(&mut p, 3, &text("0000001"));
+    put(&mut p, 4, &text("0.1.0"));
+    put(&mut p, 5, &text("1.0"));
+    let (sent, received): (&[u16], &[u16]) = match std::env::var("LISTS").as_deref() {
+        Ok("min") => (&[0xAE00, 0xAE02], &[0xAE01]),
+        Ok("none") => (&[], &[]),
+        Ok("carplay") => (&[0x4301, 0xAE00, 0xAE02], &[0x4300, 0x4E0D, 0x4E0E, 0xAE01]),
+        _ => (SENT, RECEIVED),
+    };
+    put(&mut p, 6, &ids(sent));
+    put(&mut p, 7, &ids(received));
+    put(&mut p, 8, &[2]);
+    put(&mut p, 9, &20u16.to_be_bytes());
+    let mut ea = Vec::new();
+    put(&mut ea, 0, &[1]);
+    put(&mut ea, 1, &text("nl.avio.link"));
+    put(&mut ea, 2, &[4]);
+    put(&mut p, 10, &ea);
+    put(&mut p, 12, &text("en"));
+    put(&mut p, 13, &text("en"));
+    // The phone is a USB device here (the dongle is the host), which iAP2 calls the phone's
+    // "USB device mode": component 15. `carplay_interface` is only used for component 16.
+    let mut component = Vec::new();
+    put(&mut component, 0, &0u16.to_be_bytes());
+    put(&mut component, 1, &text("USBDeviceTransport"));
+    put(&mut component, 2, &[]);
+    put(&mut component, 4, &text("USBDeviceTransport"));
+    put(&mut component, 5, &[]);
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "both" {
+        put(&mut p, 15, &component);
+    }
+    if mode == "host" || mode == "both" {
+        let mut host = Vec::new();
+        put(&mut host, 0, &0u16.to_be_bytes());
+        put(&mut host, 1, &text("USBHostTransport"));
+        put(&mut host, 2, &[]);
+        put(&mut host, 3, &[carplay_interface]);
+        put(&mut host, 4, &[]);
+        put(&mut host, 5, &[]);
+        put(&mut p, 16, &host);
+    } else if mode.is_empty() || mode == "device" {
+        put(&mut p, 15, &component);
+    } else if mode == "plain" || mode == "rate" {
+        // Spec layout: 0 id, 1 name, 2 supports iAP2, 3 audio sample rate (optional).
+        let mut c = Vec::new();
+        put(&mut c, 0, &0u16.to_be_bytes());
+        put(&mut c, 1, &text("USBDeviceTransport"));
+        put(&mut c, 2, &[]);
+        if mode == "rate" {
+            put(&mut c, 3, &[8]);
+        }
+        put(&mut p, 15, &c);
+    }
+    wrap(0x1D01, &p)
+}
+
+fn wrap(id: u16, params: &[u8]) -> Vec<u8> {
+    let mut out = b"@@".to_vec();
+    out.extend_from_slice(&((params.len() + 6) as u16).to_be_bytes());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(params);
+    out
+}
+
 fn params(payload: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let mut out = Vec::new();
     let mut at = 6;
@@ -180,7 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     send("ACK", &packet(ACK, local_seq, remote_seq, 0, &[]))?;
     let mut chip = avio_bridge_carplay::mfi::Coprocessor::open()?;
     let mut buffer: Vec<u8> = Vec::new();
-    let end = Instant::now() + Duration::from_secs(25);
+    let end = Instant::now() + Duration::from_secs(45);
     while let Some(wait) = end.checked_duration_since(Instant::now()) {
         let Some(r) = recv(wait) else { break };
         println!("RX report {:#04x} flag {}", r[0], r[1]);
@@ -214,7 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let id = u16::from_be_bytes([payload[4], payload[5]]);
-        println!("CONTROL {id:#06x} params {:?}", params(payload).iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>());
+        println!("CONTROL {id:#06x} params {:?} {:02x?}", params(payload).iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>(), &payload[..payload.len().min(60)]);
         let answer = match id {
             0xAA00 => {
                 let cert = chip.certificate()?;
@@ -234,6 +333,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             0xAA04 => {
                 println!("AUTHENTICATION FAILED");
+                None
+            }
+            0x1D00 => {
+                println!("StartIdentification: sending IdentificationInformation");
+                Some(identification(3))
+            }
+            0x1D02 => {
+                println!("IDENTIFICATION ACCEPTED");
+                None
+            }
+            0x1D03 => {
+                println!("IDENTIFICATION REJECTED, fields {:?}", params(payload).iter().map(|(k, _)| *k).collect::<Vec<_>>());
                 None
             }
             _ => None,
