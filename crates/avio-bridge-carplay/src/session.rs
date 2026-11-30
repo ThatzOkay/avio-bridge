@@ -16,6 +16,7 @@ use iap2_csm::{
     messages::{
         authentication::{AuthenticationCertificate, AuthenticationResponse, RequestAuthenticationChallengeResponse},
         car_play::{CarPlayStartSession, CarPlayStartSessionWiredAttributes, CarPlayStartSessionWirelessAttributes},
+        power::PowerSourceUpdate,
         identification::{
             BluetoothTransportComponent, ExternalAccessoryProtocol, IdentificationInformation, MatchAction,
             PowerProvidingCapability, USBHostTransportComponent, WirelessCarPlayTransportComponent,
@@ -92,12 +93,22 @@ const RECEIVED: &[u16] = &[
 const SENT_MIN: &[u16] = &[0x5703, 0x4301, 0xAE00, 0xAE02];
 const RECEIVED_MIN: &[u16] = &[0x5702, 0x4300, 0x4E0D, 0x4E0E, 0xAE01];
 
+/// `PowerSourceUpdate`: the accessory tells the phone what current it can give.
+const POWER_SOURCE_UPDATE: u16 = 0xAE03;
+/// Current the dongle offers a wired phone, in mA. The USB-A port is an external 5 V supply, not a limit of its own.
+const WIRED_AVAILABLE_MA: u16 = 1000;
+
 fn ids(messages: &[u16]) -> Vec<u8> {
     messages.iter().flat_map(|m| m.to_be_bytes()).collect()
 }
 
 fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
     let (sent, received) = if minimal { (SENT_MIN, RECEIVED_MIN) } else { (SENT, RECEIVED) };
+    let wired = matches!(acc.transport, Transport::Wired { .. });
+    let mut sent = sent.to_vec();
+    if wired {
+        sent.push(POWER_SOURCE_UPDATE);
+    }
     IdentificationInformation {
         name: acc.name.clone(),
         model_identifier: "Avio Link".into(),
@@ -105,9 +116,10 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
         serial_number: "0000001".into(),
         firmware_version: env!("CARGO_PKG_VERSION").into(),
         hardware_version: "1.0".into(),
-        messages_sent_by_accessory: ids(sent),
+        messages_sent_by_accessory: ids(&sent),
         messages_received_from_accessory: ids(received),
-        power_providing_capability: PowerProvidingCapability::None,
+        // A wired phone charges from the dongle; without this it is told no power is provided.
+        power_providing_capability: if wired { PowerProvidingCapability::Advanced } else { PowerProvidingCapability::None },
         maximum_current_drawn_from_device: 20,
         supported_external_accessory_protocol: vec![ExternalAccessoryProtocol {
             id: 1,
@@ -362,7 +374,19 @@ fn handle(
             log(&format!("signed a {} byte challenge in {:?}", request.challenge.len(), started.elapsed()));
             out.push(AuthenticationResponse { response }.encode());
         }
-        0xAA05 => log("authentication succeeded"),
+        0xAA05 => {
+            log("authentication succeeded");
+            if matches!(acc.transport, Transport::Wired { .. }) {
+                log(&format!("offering the phone {WIRED_AVAILABLE_MA} mA"));
+                out.push(
+                    PowerSourceUpdate {
+                        available_current_for_device: Some(WIRED_AVAILABLE_MA),
+                        device_battery_should_charge_if_power_is_present: Some(true),
+                    }
+                    .encode(),
+                );
+            }
+        }
         0xAA04 => return Err("the phone reports authentication failed".into()),
         0x5702 => match &acc.transport {
             Transport::Wireless { wifi, .. } => {
@@ -416,6 +440,8 @@ mod tests {
             source_version: "950.7.1".into(),
         };
         let id = identification(&acc, true);
+        assert_eq!(id.power_providing_capability, PowerProvidingCapability::Advanced);
+        assert!(id.messages_sent_by_accessory.chunks(2).any(|m| m == POWER_SOURCE_UPDATE.to_be_bytes()));
         assert_eq!(id.usb_host_transport_component.len(), 1);
         assert_eq!(id.usb_host_transport_component[0].car_play_interface_number, Some(3));
         assert!(id.bluetooth_transport_component.is_empty() && id.wireless_car_play_transport_component.is_none());
