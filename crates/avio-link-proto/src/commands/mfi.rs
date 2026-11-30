@@ -19,6 +19,8 @@ pub enum MfiCommand {
     Certificate = 0x01,
     /// The payload is the challenge (1..=[`CHALLENGE_MAX`] bytes); answers the signature.
     Sign = 0x02,
+    /// Answers one byte, the chip's protocol major (2 signs a SHA-1 digest, 3 a SHA-256 one).
+    ProtocolMajor = 0x03,
 }
 
 impl TryFrom<u8> for MfiCommand {
@@ -28,6 +30,7 @@ impl TryFrom<u8> for MfiCommand {
         match value {
             0x01 => Ok(Self::Certificate),
             0x02 => Ok(Self::Sign),
+            0x03 => Ok(Self::ProtocolMajor),
             _ => Err(()),
         }
     }
