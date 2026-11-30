@@ -34,6 +34,21 @@ fn main() -> std::io::Result<()> {
         }
     });
 
+    // What the phone does on the AirPlay port after CarPlayStartSession: log it, answer nothing.
+    let airplay = std::net::TcpListener::bind(("::", acc.port as u16))?;
+    thread::spawn(move || {
+        while let Ok((mut stream, peer)) = airplay.accept() {
+            log(&format!("AirPlay port: connection from {peer}"));
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = std::io::Read::read(&mut stream, &mut buf) {
+                    log(&format!("AirPlay {peer}: {n} bytes {:?}", String::from_utf8_lossy(&buf[..n.min(400)])));
+                }
+                log(&format!("AirPlay {peer}: closed"));
+            });
+        }
+    });
+
     let iap = Listener::bind(IAP_CHANNEL)?;
     loop {
         let (fd, peer) = iap.accept()?;
