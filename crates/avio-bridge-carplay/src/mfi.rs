@@ -188,3 +188,29 @@ fn set_slave(file: &fs::File, address: u16) -> Result<(), MfiError> {
         Ok(())
     }
 }
+
+/// The chip as the authentication source of an iAP2 session. Each call takes the chip lock and
+/// opens the bus, like [`crate::handle_mfi`], so a session and Avio's own requests never interleave.
+pub struct ChipAuth;
+
+impl ChipAuth {
+    fn with_chip<T>(op: impl FnOnce(&mut Coprocessor) -> Result<T, MfiError>) -> Result<T, String> {
+        let _chip = crate::CHIP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chip = Coprocessor::open().map_err(|e| e.to_string())?;
+        op(&mut chip).map_err(|e| e.to_string())
+    }
+}
+
+impl crate::session::Auth for ChipAuth {
+    fn certificate(&mut self) -> Result<Vec<u8>, String> {
+        Self::with_chip(Coprocessor::certificate)
+    }
+
+    fn sign(&mut self, challenge: &[u8]) -> Result<Vec<u8>, String> {
+        Self::with_chip(|chip| chip.sign(challenge))
+    }
+
+    fn protocol_major(&mut self) -> u8 {
+        Self::with_chip(Coprocessor::protocol_major).unwrap_or(0)
+    }
+}

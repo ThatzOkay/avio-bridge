@@ -18,6 +18,7 @@ use avio_link_proto::{
     commands::mfi::{COMMAND_TYPE, MfiCommand},
 };
 
+pub mod accessory;
 pub mod mfi;
 pub mod session;
 
