@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    os::fd::{AsRawFd, OwnedFd},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Mutex, Once,
@@ -37,6 +38,8 @@ static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 static START: Once = Once::new();
 static OUT: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
 static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
+/// A second handle on the wired session's stream, to end the session from [`close`].
+static WIRED: Mutex<Option<OwnedFd>> = Mutex::new(None);
 /// Write halves of the tunnelled connections.
 static STREAMS: Mutex<Option<HashMap<u16, TcpStream>>> = Mutex::new(None);
 
@@ -89,6 +92,10 @@ pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
 pub fn close() {
     WANTED.store(false, Ordering::Release);
     RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if let Some(fd) = WIRED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // SAFETY: shutdown on a descriptor we own; the session and the pump see end of stream and release the USB interface.
+        unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+    }
     *OUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     for (_, stream) in streams(std::mem::take) {
         let _ = stream.shutdown(Shutdown::Both);
@@ -130,6 +137,12 @@ fn run_wired() {
         return;
     }
     set_state(CarplayState::Connected);
+    // SAFETY: dup of a descriptor we own.
+    let copy = unsafe { libc::dup(connection.fd.as_raw_fd()) };
+    if copy >= 0 {
+        // SAFETY: dup returned a new descriptor that nothing else owns.
+        *WIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(copy) });
+    }
     let result = session::run(connection.fd, &acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
     log(&format!("wired iAP session ended: {result:?}"));
     if WANTED.load(Ordering::Acquire) {
