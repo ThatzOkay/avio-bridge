@@ -33,7 +33,7 @@ pub const TOUCH_HID_UID: u32 = 0x2a2a_2a2a;
 pub const KNOB_HID_UID: u32 = 0x2a2a_2a2b;
 pub const MEDIA_HID_UID: u32 = 0x2a2a_2a2c;
 pub const TELEPHONY_HID_UID: u32 = 0x2a2a_2a2d;
-const TOUCH_CONTACTS: usize = 2;
+pub(crate) const TOUCH_CONTACTS: usize = 2;
 
 /// What the accessory is. Everything but the display is about identity.
 #[derive(Clone, Debug)]

@@ -9,6 +9,7 @@
 pub mod auth_setup;
 pub mod control_cipher;
 pub mod crypto;
+pub mod events;
 pub mod info;
 pub mod pair_setup;
 pub mod pair_verify;

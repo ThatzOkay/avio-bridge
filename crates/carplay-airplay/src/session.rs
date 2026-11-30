@@ -89,6 +89,11 @@ impl Receiver {
     }
 
     /// What the phone said about itself in the session-level SETUP, once it has.
+    /// The secret the pair-verify agreed, once it has; the event channel's keys come from it.
+    pub fn shared_secret(&self) -> Option<[u8; 32]> {
+        self.verify.shared_secret()
+    }
+
     pub fn peer(&self) -> Option<&Peer> {
         self.peer.as_ref()
     }

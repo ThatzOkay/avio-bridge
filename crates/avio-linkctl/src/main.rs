@@ -26,6 +26,7 @@ use std::{
 
 use carplay_airplay::{
     auth_setup::MfiSigner,
+    events::{Contact, EventChannel},
     info::Info,
     screen::{AnnexB, Codec, ScreenSink, ScreenStream},
     session::Receiver,
@@ -298,7 +299,28 @@ fn carplay(mut dongle: Connection) {
     let mut ports: HashMap<u16, u16> = HashMap::new();
     let mut timed: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut screens: HashMap<u16, ScreenStream<GstWindow>> = HashMap::new();
+    let mut events: HashMap<u16, (EventChannel, std::time::Instant)> = HashMap::new();
+    // `AVIO_TAP=x,y` (fractions of the screen) taps once, a few seconds after the event channel is up.
+    let mut tap: Option<(f64, f64)> = std::env::var("AVIO_TAP").ok().and_then(|t| {
+        let (x, y) = t.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
     loop {
+        if let Some((fx, fy)) = tap
+            && let Some((id, (channel, since))) = events.iter_mut().next().map(|(id, e)| (*id, e))
+            && since.elapsed() > Duration::from_secs(8)
+        {
+            tap = None;
+            let info = accessory_info();
+            let at = |down| [Contact { x: (fx * f64::from(info.width_pixels)) as u16, y: (fy * f64::from(info.height_pixels)) as u16, down }];
+            for (down, wait) in [(true, 120), (false, 0)] {
+                println!("touch: {} at {fx},{fy}", if down { "down" } else { "up" });
+                for chunk in channel.touch(&at(down)).chunks(MAX_STREAM_DATA) {
+                    dongle.send_stream(id, StreamKind::Data, chunk).unwrap_or_else(|e| fail("send", e));
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+        }
         let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
         let id = frame.id;
         match frame.kind {
@@ -315,7 +337,14 @@ fn carplay(mut dongle: Connection) {
                         (None, _) => println!("stream {id}: the screen port without a screen SETUP"),
                         (_, Err(e)) => println!("stream {id}: gst-launch-1.0: {e}"),
                     }
-                } else if port != EVENT_PORT {
+                } else if port == EVENT_PORT {
+                    match receivers.values().find_map(Receiver::shared_secret) {
+                        Some(shared) => {
+                            events.insert(id, (EventChannel::new(&shared), std::time::Instant::now()));
+                        }
+                        None => println!("stream {id}: the event port before pair-verify"),
+                    }
+                } else {
                     receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings), AIRPLAY_PORTS).with_info(accessory_info()));
                 }
             }
@@ -323,6 +352,7 @@ fn carplay(mut dongle: Connection) {
                 println!("stream {id}: closed");
                 receivers.remove(&id);
                 screens.remove(&id);
+                events.remove(&id);
                 ports.remove(&id);
             }
             StreamKind::Data if screens.contains_key(&id) => {
@@ -333,8 +363,22 @@ fn carplay(mut dongle: Connection) {
                     screens.remove(&id);
                 }
             }
-            StreamKind::Data if ports.get(&id) == Some(&EVENT_PORT) => {
-                println!("stream {id}: event channel sent {} bytes", frame.bytes.len());
+            StreamKind::Data if events.contains_key(&id) => {
+                let Some((channel, _)) = events.get_mut(&id) else { continue };
+                match channel.feed(&frame.bytes) {
+                    Ok((out, requests)) => {
+                        for chunk in out.chunks(MAX_STREAM_DATA) {
+                            dongle.send_stream(id, StreamKind::Data, chunk).unwrap_or_else(|e| fail("send", e));
+                        }
+                        for request in requests {
+                            println!("stream {id}: event {} {}", request.method, request.path);
+                        }
+                    }
+                    Err(e) => {
+                        println!("stream {id}: event channel {e:?}");
+                        events.remove(&id);
+                    }
+                }
             }
             StreamKind::Data => {
                 let Some(receiver) = receivers.get_mut(&id) else { continue };
