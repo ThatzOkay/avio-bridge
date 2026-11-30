@@ -22,6 +22,7 @@ pub mod accessory;
 pub mod mfi;
 pub mod service;
 pub mod session;
+pub mod wired;
 
 /// Apple's USB vendor id; the Android bridge ignores these devices.
 pub const APPLE_VID: u16 = 0x05ac;

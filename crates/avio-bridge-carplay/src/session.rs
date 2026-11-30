@@ -124,8 +124,9 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
         usb_host_transport_component: match &acc.transport {
             Transport::Wired { ncm_interface, .. } => vec![USBHostTransportComponent {
                 id: 0,
-                name: "usb".into(),
-                supports_iap2_connection: false,
+                name: "USBHostTransport".into(),
+                // The phone rejects the component without this marker (verified on iOS 15.8.4).
+                supports_iap2_connection: true,
                 car_play_interface_number: Some(*ncm_interface),
                 supports_car_play: true,
                 theme_asset_identifier: None,

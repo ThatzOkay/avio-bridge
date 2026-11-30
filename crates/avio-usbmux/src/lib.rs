@@ -5,8 +5,9 @@
 
 mod device;
 pub mod lockdown;
+pub mod pair;
 mod mux;
 pub mod tls;
 
-pub use device::{APPLE_VENDOR, IPHONE_PRODUCT, NCM_CONFIGURATION, NusbBulk};
+pub use device::{APPLE_VENDOR, IPHONE_PRODUCT, NCM_CONFIGURATION, NusbBulk, phone_present};
 pub use mux::{Bulk, ConnectionId, Mux};

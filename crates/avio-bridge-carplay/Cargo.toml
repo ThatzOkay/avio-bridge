@@ -16,3 +16,4 @@ iap2-link = { path = "../iap2-link" }
 iap2-csm = { path = "../iap2-csm" }
 avio-bridge-bt = { path = "../avio-bridge-bt" }
 avio-link-tcp = { path = "../avio-link-tcp" }
+avio-usbmux = { path = "../avio-usbmux" }

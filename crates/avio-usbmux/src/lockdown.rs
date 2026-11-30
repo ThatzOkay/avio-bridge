@@ -70,6 +70,34 @@ impl<B: Bulk> Stream for MuxStream<'_, B> {
     }
 }
 
+/// A connection that owns its mux, for a stream handed to another thread. Closes the connection on drop.
+pub struct OwnedMuxStream<B: Bulk> {
+    mux: Mux<B>,
+    id: ConnectionId,
+}
+
+impl<B: Bulk> OwnedMuxStream<B> {
+    pub fn new(mux: Mux<B>, id: ConnectionId) -> Self {
+        Self { mux, id }
+    }
+}
+
+impl<B: Bulk> Stream for OwnedMuxStream<B> {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.mux.send(self.id, data)
+    }
+
+    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.mux.recv(self.id, buf, timeout)
+    }
+}
+
+impl<B: Bulk> Drop for OwnedMuxStream<B> {
+    fn drop(&mut self) {
+        let _ = self.mux.close(self.id);
+    }
+}
+
 fn read_exact(stream: &mut dyn Stream, out: &mut [u8], timeout: Duration) -> io::Result<()> {
     let mut filled = 0;
     while filled < out.len() {

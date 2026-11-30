@@ -18,6 +18,7 @@ const BULK_IN: u8 = 0x85;
 /// Vendor request that asks the phone to add the extended function `NCM Control` (selector 3).
 const SELECT_FUNCTION: u8 = 0x52;
 const FUNCTION_NCM: u16 = 3;
+const CDC_DATA_CLASS: u8 = 0x0a;
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -31,14 +32,28 @@ fn find_phone() -> io::Result<nusb::DeviceInfo> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no iPhone (05ac:12a8) on the USB bus"))
 }
 
+fn ncm_data_interface(device: &nusb::Device) -> io::Result<u8> {
+    device
+        .configurations()
+        .find(|c| c.configuration_value() == NCM_CONFIGURATION)
+        .and_then(|c| c.interface_alt_settings().find(|a| a.class() == CDC_DATA_CLASS).map(|a| a.interface_number()))
+        .ok_or_else(|| other("configuration 5 has no CDC data interface"))
+}
+
 fn has_ncm_configuration(device: &nusb::Device) -> bool {
     device.configurations().any(|c| c.configuration_value() == NCM_CONFIGURATION)
+}
+
+/// Whether an iPhone in device mode is on the USB bus.
+pub fn phone_present() -> bool {
+    find_phone().is_ok()
 }
 
 /// The phone's mux interface on bulk endpoints `0x04` (OUT) and `0x85` (IN).
 pub struct NusbBulk {
     out: Endpoint<BulkType, Out>,
     input: Endpoint<BulkType, In>,
+    ncm_interface: u8,
     // Keeps the interface claimed.
     _interface: nusb::Interface,
     _device: nusb::Device,
@@ -74,7 +89,14 @@ impl NusbBulk {
         let interface = device.detach_and_claim_interface(MUX_INTERFACE).wait().map_err(io::Error::from)?;
         let out = interface.endpoint::<BulkType, Out>(BULK_OUT).map_err(io::Error::from)?;
         let input = interface.endpoint::<BulkType, In>(BULK_IN).map_err(io::Error::from)?;
-        Ok(Self { out, input, _interface: interface, _device: device })
+        let ncm_interface = ncm_data_interface(&device)?;
+        Ok(Self { out, input, ncm_interface, _interface: interface, _device: device })
+    }
+
+    /// The CDC data interface of the NCM function in configuration 5: the number the accessory
+    /// declares in its identification.
+    pub fn ncm_interface(&self) -> u8 {
+        self.ncm_interface
     }
 
     fn wait_for_ncm_configuration() -> io::Result<nusb::Device> {
@@ -109,6 +131,12 @@ impl Bulk for NusbBulk {
         let done = self.input.transfer_blocking(Buffer::new(len), timeout);
         match done.status {
             Ok(()) => {
+                let n = done.actual_len.min(buf.len());
+                buf[..n].copy_from_slice(&done.buffer[..n]);
+                Ok(n)
+            }
+            // A transfer cancelled at the deadline can still have caught a packet.
+            Err(nusb::transfer::TransferError::Cancelled) if done.actual_len > 0 => {
                 let n = done.actual_len.min(buf.len());
                 buf[..n].copy_from_slice(&done.buffer[..n]);
                 Ok(n)

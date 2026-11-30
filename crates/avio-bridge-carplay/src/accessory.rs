@@ -1,12 +1,13 @@
 //! Fills in [`Accessory`] from what the dongle knows about itself: the Bluetooth address, the
 //! hostapd configuration of the Wi-Fi access point and the address of the Wi-Fi interface.
 
-use std::{fs, io};
+use std::{fs, io, thread, time::{Duration, Instant}};
 
 use crate::session::{Accessory, Transport, Wifi};
 
 const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 const BT_ADDRESS: &str = "/sys/class/bluetooth/hci0/address";
+const USB_INTERFACE: &str = "usb0";
 const WIFI_INTERFACE: &str = "wlan0";
 const AIRPLAY_PORT: u32 = 7000;
 const SOURCE_VERSION: &str = "950.7.1";
@@ -60,6 +61,60 @@ pub fn discover(name: &str) -> io::Result<Accessory> {
         transport: Transport::Wireless { bt_mac, wifi, ip: link_local(wlan_mac) },
         port: AIRPLAY_PORT,
         device_id: wlan_text.trim().to_string(),
+        public_key: "00".into(),
+        source_version: SOURCE_VERSION.into(),
+    })
+}
+
+/// Sets the interface up, which gives it its link-local address.
+fn bring_up(interface: &str) -> io::Result<()> {
+    // SAFETY: a datagram socket is only used as the target of the interface ioctls below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ifreq is plain data; zero is a valid starting value.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (slot, byte) in request.ifr_name.iter_mut().zip(interface.bytes().take(libc::IFNAMSIZ - 1)) {
+        *slot = byte as libc::c_char;
+    }
+    let result = (|| {
+        // SAFETY: request is a valid ifreq for both calls; the flags union is read after SIOCGIFFLAGS filled it.
+        unsafe {
+            if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut request) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            if libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &request) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: fd is the socket opened above.
+    unsafe { libc::close(fd) };
+    result
+}
+
+/// The accessory for a wired phone: the NCM interface `usb0` appears once the phone's configuration is
+/// active, and the phone is sent to this side's link-local address on it.
+pub fn discover_wired(name: &str, ncm_interface: u8) -> io::Result<Accessory> {
+    let address = format!("/sys/class/net/{USB_INTERFACE}/address");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        match fs::read_to_string(&address) {
+            Ok(text) => break text,
+            Err(e) if Instant::now() >= deadline => return Err(io::Error::new(e.kind(), format!("{USB_INTERFACE}: {e} (is cdc_ncm loaded?)"))),
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    let mac = parse_mac(&text).ok_or_else(|| invalid("USB interface address"))?;
+    bring_up(USB_INTERFACE)?;
+    Ok(Accessory {
+        name: name.to_string(),
+        transport: Transport::Wired { ncm_interface, ip: link_local(mac) },
+        port: AIRPLAY_PORT,
+        device_id: text.trim().to_string(),
         public_key: "00".into(),
         source_version: SOURCE_VERSION.into(),
     })

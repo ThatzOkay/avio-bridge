@@ -1,0 +1,129 @@
+//! Wired CarPlay for a phone that is a USB device (iOS before 17): USBMUX and Lockdown over the phone's
+//! mux interface, the CarKit service on top of them, and the iAP2 session over that service's TLS stream.
+//! [`connect`] hands the stream out as a descriptor, like the Bluetooth transport does.
+
+use std::{
+    io,
+    os::fd::{FromRawFd, OwnedFd, AsRawFd},
+    path::Path,
+    thread,
+    time::Duration,
+};
+
+use avio_usbmux::{
+    Mux, NusbBulk,
+    lockdown::{self, MuxStream, OwnedMuxStream, PORT, Stream},
+    pair::PairRecord,
+    tls::TlsStream,
+};
+
+const SERVICE: &str = "com.apple.carkit.service";
+const POLL: Duration = Duration::from_millis(10);
+
+fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds has room for the two descriptors socketpair writes.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are new and owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn set_nonblocking(fd: &OwnedFd) {
+    // SAFETY: fcntl on a descriptor we own.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+}
+
+/// What a wired connection gives the session.
+pub struct Connection {
+    /// The iAP2 byte stream.
+    pub fd: OwnedFd,
+    /// CDC data interface of the phone's NCM function, declared in the identification.
+    pub ncm_interface: u8,
+}
+
+/// Brings the phone's mux up, starts the CarKit service with the pair record in `pair_dir` and returns the stream.
+pub fn connect(pair_dir: &Path, log: &dyn Fn(&str)) -> io::Result<Connection> {
+    let record = PairRecord::load(pair_dir)?;
+    let bulk = NusbBulk::open()?;
+    let ncm_interface = bulk.ncm_interface();
+    let mut mux = Mux::start(bulk)?;
+
+    let lockdown_id = mux.connect(PORT, Duration::from_secs(3))?;
+    let version = lockdown::product_version(&mut MuxStream { mux: &mut mux, id: lockdown_id })?;
+    log(&format!("phone runs iOS {version}"));
+    if !lockdown::uses_usbmux(&version) {
+        return Err(io::Error::other(format!("iOS {version} is not driven over usbmux")));
+    }
+    let service = {
+        let mut plain = MuxStream { mux: &mut mux, id: lockdown_id };
+        if !lockdown::start_session(&mut plain, &record.host_id, &record.system_buid)? {
+            return Err(io::Error::other("the lockdown session is not TLS"));
+        }
+        let mut tls = TlsStream::connect(plain, &record.identity)?;
+        lockdown::start_service(&mut tls, SERVICE)?
+    };
+    mux.close(lockdown_id)?;
+    if !service.ssl {
+        return Err(io::Error::other("the CarKit service is not TLS"));
+    }
+    let id = mux.connect(service.port, Duration::from_secs(3))?;
+    let tls = TlsStream::connect(OwnedMuxStream::new(mux, id), &record.identity)?;
+    log(&format!("CarKit service on port {} is up", service.port));
+
+    let (session_end, pump_end) = socketpair()?;
+    set_nonblocking(&pump_end);
+    thread::spawn(move || pump(tls, pump_end));
+    Ok(Connection { fd: session_end, ncm_interface })
+}
+
+/// Moves bytes between the TLS stream and the descriptor the session reads until either side ends.
+fn pump(mut tls: TlsStream<OwnedMuxStream<NusbBulk>>, socket: OwnedFd) {
+    let raw = socket.as_raw_fd();
+    let mut buf = vec![0u8; 16384];
+    loop {
+        match tls.recv(&mut buf, POLL) {
+            Ok(0) => return,
+            Ok(n) => {
+                if write_all(raw, &buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => return,
+        }
+        // SAFETY: buf is valid for buf.len() bytes.
+        let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+        match n {
+            0 => return,
+            n if n > 0 => {
+                if tls.send(&buf[..n as usize]).is_err() {
+                    return;
+                }
+            }
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => {}
+            _ => return,
+        }
+    }
+}
+
+fn write_all(fd: i32, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        // SAFETY: data is valid for data.len() bytes.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::WouldBlock {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            return Err(e);
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}

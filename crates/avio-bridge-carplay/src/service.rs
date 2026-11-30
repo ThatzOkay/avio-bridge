@@ -21,13 +21,15 @@ use avio_bridge_bt::{rfcomm::Listener, sdp};
 use avio_link_proto::commands::carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind};
 use tokio::sync::mpsc::Sender;
 
-use crate::{accessory, mfi::ChipAuth, session};
+use crate::{accessory, mfi::ChipAuth, session, wired};
 
 const IAP_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
 const CARPLAY_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
 const IAP_CHANNEL: u8 = 3;
 const CARPLAY_CHANNEL: u8 = 5;
 const NAME: &str = "Avio";
+/// Where the pair record of the wired phone lives.
+const PAIR_DIR: &str = "/etc/avio-link/pair";
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU8 = AtomicU8::new(CarplayState::Idle as u8);
@@ -66,15 +68,20 @@ pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
     close();
     let acc = accessory::discover(NAME)?;
     START.call_once(|| start_listeners(acc.clone()));
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+    WANTED.store(true, Ordering::Release);
+    set_state(CarplayState::Waiting);
+    // A phone on the USB cable is driven over it; otherwise the Bluetooth services are announced.
+    if avio_usbmux::phone_present() {
+        thread::spawn(run_wired);
+        return Ok(state());
+    }
     let mut records = Vec::new();
     for (uuid, channel, name) in [(IAP_UUID, IAP_CHANNEL, "Wireless iAP"), (CARPLAY_UUID, CARPLAY_CHANNEL, "Wireless CarPlay")] {
         let uuid = sdp::parse_uuid(uuid).expect("constant uuid");
         records.push(sdp::register(&sdp::Record { uuid, channel, name })?);
     }
     *RECORDS.lock().unwrap_or_else(|e| e.into_inner()) = records;
-    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
-    WANTED.store(true, Ordering::Release);
-    set_state(CarplayState::Waiting);
     Ok(state())
 }
 
@@ -105,6 +112,28 @@ pub fn from_avio(payload: &[u8]) {
             }
         }
         StreamKind::Open => {}
+    }
+}
+
+/// One wired session: connects to the phone over USB, runs iAP2 on the CarKit stream and ends with it.
+fn run_wired() {
+    let dir = std::env::var("AVIO_PAIR_DIR").unwrap_or_else(|_| PAIR_DIR.into());
+    let connection = match wired::connect(std::path::Path::new(&dir), &log) {
+        Ok(c) => c,
+        Err(e) => return log(&format!("wired connection: {e}")),
+    };
+    let acc = match accessory::discover_wired(NAME, connection.ncm_interface) {
+        Ok(a) => a,
+        Err(e) => return log(&format!("wired accessory: {e}")),
+    };
+    if !WANTED.load(Ordering::Acquire) {
+        return;
+    }
+    set_state(CarplayState::Connected);
+    let result = session::run(connection.fd, &acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+    log(&format!("wired iAP session ended: {result:?}"));
+    if WANTED.load(Ordering::Acquire) {
+        set_state(CarplayState::Waiting);
     }
 }
 
