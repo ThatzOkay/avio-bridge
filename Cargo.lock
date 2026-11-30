@@ -85,9 +85,11 @@ dependencies = [
 name = "avio-bridge-android"
 version = "0.1.0"
 dependencies = [
+ "avio-bridge-bt",
  "avio-bridge-core",
  "avio-link-proto",
  "futures-lite",
+ "libc",
  "nusb",
 ]
 

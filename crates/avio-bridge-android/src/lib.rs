@@ -9,10 +9,13 @@
 //! offline, or a new Android Auto VERSION_REQUEST arrives on a live session) the phone
 //! is reset and re-armed, so every host session meets a fresh phone session.
 
+mod wireless;
+
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Write},
+    net::{Shutdown, TcpStream},
     sync::{
         LazyLock, Mutex,
         mpsc::{self, RecvTimeoutError, Sender},
@@ -197,11 +200,15 @@ enum Msg {
     PhoneGone(u64),
 }
 
+/// How the phone is attached: over USB (wired) or as a TCP connection (wireless).
+enum Link {
+    Usb { dev: Device, _iface: Interface, tx: EndpointWrite<Bulk> },
+    Tcp(TcpStream),
+}
+
 struct Phone {
     id: u64,
-    dev: Device,
-    _iface: Interface,
-    tx: EndpointWrite<Bulk>,
+    link: Link,
 }
 
 /// Puts the phone into a fresh accessory-mode session and starts forwarding its bytes
@@ -243,17 +250,50 @@ fn arm(id: u64, mut node_tx: File, msgs: Sender<Msg>) -> Res<Phone> {
             }
         }
     });
-    Ok(Phone { id, dev, _iface: iface, tx })
+    Ok(Phone { id, link: Link::Usb { dev, _iface: iface, tx } })
+}
+
+/// Starts forwarding what a phone on the Wi-Fi sends to the gadget node.
+fn arm_wireless(id: u64, socket: TcpStream, mut node_tx: File, msgs: Sender<Msg>) -> Res<Phone> {
+    let mut rx = socket.try_clone()?;
+    thread::spawn(move || {
+        let mut buf = vec![0u8; BUF];
+        loop {
+            match rx.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    let _ = node_tx.write_all(&buf[..n]);
+                }
+                _ => {
+                    let _ = msgs.send(Msg::PhoneGone(id));
+                    return;
+                }
+            }
+        }
+    });
+    eprintln!("armed: wireless phone");
+    Ok(Phone { id, link: Link::Tcp(socket) })
 }
 
 fn teardown(phone: Phone) {
-    // A USB reset makes the phone drop accessory mode and its Android Auto session.
-    let _ = phone.dev.reset().wait();
+    match phone.link {
+        // A USB reset makes the phone drop accessory mode and its Android Auto session.
+        Link::Usb { dev, .. } => {
+            let _ = dev.reset().wait();
+        }
+        Link::Tcp(socket) => {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 fn forward(phone: &mut Phone, bytes: &[u8]) -> Res<()> {
-    phone.tx.write_all(bytes)?;
-    phone.tx.flush()?;
+    match &mut phone.link {
+        Link::Usb { tx, .. } => {
+            tx.write_all(bytes)?;
+            tx.flush()?;
+        }
+        Link::Tcp(socket) => socket.write_all(bytes)?,
+    }
     Ok(())
 }
 
@@ -309,6 +349,7 @@ pub fn run() -> ! {
             pending.clear();
             live = false;
         }
+        wireless::set_wanted(session_wanted());
         if !session_wanted() {
             // Idle: leave the phone alone.
             if let Some(p) = phone.take() {
@@ -320,7 +361,13 @@ pub fn run() -> ! {
             continue;
         }
         if phone.is_none() {
-            match arm(next_id, link.tx.try_clone().expect("clone host link"), msgs_tx.clone()) {
+            let node_tx = link.tx.try_clone().expect("clone host link");
+            // A phone that came over Wi-Fi first; otherwise one on the USB host port.
+            let armed = match wireless::take_phone() {
+                Some(socket) => arm_wireless(next_id, socket, node_tx, msgs_tx.clone()),
+                None => arm(next_id, node_tx, msgs_tx.clone()),
+            };
+            match armed {
                 Ok(p) => {
                     next_id += 1;
                     note_armed();
