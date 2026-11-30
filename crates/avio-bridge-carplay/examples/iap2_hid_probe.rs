@@ -171,6 +171,21 @@ fn identification(carplay_interface: u8) -> Vec<u8> {
     wrap(0x1D01, &p)
 }
 
+/// CarPlayStartSession (0x4301) with wired attributes; the address, port and key are
+/// placeholders for a protocol probe.
+fn start_session() -> Vec<u8> {
+    let mut wired = Vec::new();
+    put(&mut wired, 0, &text("192.168.50.2"));
+    let mut p = Vec::new();
+    put(&mut p, 0, &wired);
+    put(&mut p, 2, &7000u32.to_be_bytes());
+    put(&mut p, 3, &text("02:00:00:00:00:01"));
+    put(&mut p, 4, &text("0000000000000000000000000000000000000000000000000000000000000000"));
+    put(&mut p, 5, &text("280.33.8"));
+    println!("sending CarPlayStartSession");
+    wrap(0x4301, &p)
+}
+
 fn wrap(id: u16, params: &[u8]) -> Vec<u8> {
     let mut out = b"@@".to_vec();
     out.extend_from_slice(&((params.len() + 6) as u16).to_be_bytes());
@@ -341,7 +356,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             0x1D02 => {
                 println!("IDENTIFICATION ACCEPTED");
-                None
+                if std::env::var("START").is_ok() {
+                    Some(start_session())
+                } else {
+                    None
+                }
             }
             0x1D03 => {
                 println!("IDENTIFICATION REJECTED, fields {:?}", params(payload).iter().map(|(k, _)| *k).collect::<Vec<_>>());
