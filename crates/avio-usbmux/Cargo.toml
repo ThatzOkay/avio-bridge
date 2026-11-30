@@ -8,5 +8,10 @@ description = "The iPhone's USBMUX protocol: TCP connections to the phone over i
 [dependencies]
 nusb = "0.2.9"
 plist = "1"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+pem = "3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+x509-parser = { version = "0.18", features = ["verify-aws"] }

@@ -49,6 +49,11 @@ pub fn decode_response(body: &[u8]) -> io::Result<Dictionary> {
     Ok(dict)
 }
 
+/// Whether `error` is the phone's lockdown error `name` (`InvalidHostID`, `PasswordProtected`, ...).
+pub fn is_error(error: &io::Error, name: &str) -> bool {
+    error.to_string().strip_prefix("lockdown: ").is_some_and(|e| e == name)
+}
+
 /// A byte stream with a deadline; the plain mux connection, and later the TLS stream over it.
 pub trait Stream {
     fn send(&mut self, data: &[u8]) -> io::Result<()>;

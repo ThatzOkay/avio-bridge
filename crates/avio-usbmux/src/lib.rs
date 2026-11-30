@@ -6,6 +6,7 @@
 mod device;
 pub mod lockdown;
 pub mod pair;
+pub mod pairing;
 mod mux;
 pub mod tls;
 
