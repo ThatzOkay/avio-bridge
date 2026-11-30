@@ -32,6 +32,8 @@ const CARPLAY_CHANNEL: u8 = 5;
 const NAME: &str = "Avio";
 /// TCP port the phone connects its event channel to, as told in the session-level SETUP.
 pub const EVENT_PORT: u16 = 7001;
+/// TCP port the screen stream's packets go to, as told in the stream SETUP.
+pub const SCREEN_PORT: u16 = 7010;
 /// UDP ports named in the same reply for clock sync and the keep-alive beacon.
 pub const TIMING_PORT: u16 = 7002;
 pub const KEEP_ALIVE_PORT: u16 = 7003;
@@ -169,7 +171,7 @@ fn start_listeners(acc: session::Accessory) {
     thread::spawn(move || accept_iap(&iap_acc));
     thread::spawn(accept_carplay_channel);
     // The control port, then the ports the session-level SETUP hands out (see `carplay_airplay::setup::Ports`).
-    for port in [acc.port as u16, EVENT_PORT] {
+    for port in [acc.port as u16, EVENT_PORT, SCREEN_PORT] {
         thread::spawn(move || accept_airplay(port));
     }
     thread::spawn(answer_timing);
@@ -266,6 +268,7 @@ fn accept_airplay(port: u16) {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         log(&format!("AirPlay connection {id} from {peer}"));
         if port != EVENT_PORT
+            && port != SCREEN_PORT
             && let SocketAddr::V6(v6) = peer
         {
             *PHONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v6);

@@ -27,6 +27,7 @@ use std::{
 use carplay_airplay::{
     auth_setup::MfiSigner,
     info::Info,
+    screen::{AnnexB, Codec, ScreenSink, ScreenStream},
     session::Receiver,
     setup::Ports,
     store::{Identity, Pairings},
@@ -216,7 +217,57 @@ impl MfiSigner for Chip<'_> {
 
 /// The dongle's TCP port for the phone's event channel; the others are UDP and not tunnelled yet.
 const EVENT_PORT: u16 = 7001;
-const AIRPLAY_PORTS: Ports = Ports { event: EVENT_PORT, timing: 7002, keep_alive: 7003 };
+const SCREEN_PORT: u16 = 7010;
+const AIRPLAY_PORTS: Ports = Ports { event: EVENT_PORT, timing: 7002, keep_alive: 7003, screen: SCREEN_PORT };
+
+/// Shows the screen stream in a GStreamer window: Annex B H.264 piped into `gst-launch-1.0`.
+struct GstWindow {
+    child: std::process::Child,
+    annexb: Option<AnnexB>,
+    frames: u64,
+}
+
+impl GstWindow {
+    fn start() -> std::io::Result<Self> {
+        let child = std::process::Command::new("gst-launch-1.0")
+            .args(["-q", "fdsrc", "fd=0", "!", "h264parse", "!", "avdec_h264", "!", "videoconvert", "!", "autovideosink", "sync=false"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        Ok(Self { child, annexb: None, frames: 0 })
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = stdin.write_all(bytes);
+        }
+    }
+}
+
+impl ScreenSink for GstWindow {
+    fn on_config(&mut self, codec: Codec, record: &[u8]) {
+        println!("screen: {codec:?} configuration, {} bytes", record.len());
+        if let Some((annexb, params)) = AnnexB::from_avcc(record).filter(|_| codec == Codec::H264) {
+            self.annexb = Some(annexb);
+            self.write(&params);
+        }
+    }
+
+    fn on_frame(&mut self, access_unit: &[u8]) {
+        self.frames += 1;
+        if self.frames % 120 == 1 {
+            println!("screen: frame {} ({} bytes)", self.frames, access_unit.len());
+        }
+        if let Some(frame) = self.annexb.as_ref().and_then(|a| a.frame(access_unit)) {
+            self.write(&frame);
+        }
+    }
+}
+
+impl Drop for GstWindow {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
 
 /// What this accessory declares to the phone: a stand-in for the head unit's own description.
 fn accessory_info() -> Info {
@@ -246,6 +297,7 @@ fn carplay(mut dongle: Connection) {
     let mut receivers: HashMap<u16, Receiver> = HashMap::new();
     let mut ports: HashMap<u16, u16> = HashMap::new();
     let mut timed: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut screens: HashMap<u16, ScreenStream<GstWindow>> = HashMap::new();
     loop {
         let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
         let id = frame.id;
@@ -254,14 +306,32 @@ fn carplay(mut dongle: Connection) {
                 let port = <[u8; 2]>::try_from(&frame.bytes[..]).map_or(0, u16::from_le_bytes);
                 println!("stream {id}: the phone connected to port {port}");
                 ports.insert(id, port);
-                if port != EVENT_PORT {
+                if port == SCREEN_PORT {
+                    let key = receivers.values().find_map(Receiver::screen_key);
+                    match (key, GstWindow::start()) {
+                        (Some(key), Ok(window)) => {
+                            screens.insert(id, ScreenStream::new(key, window));
+                        }
+                        (None, _) => println!("stream {id}: the screen port without a screen SETUP"),
+                        (_, Err(e)) => println!("stream {id}: gst-launch-1.0: {e}"),
+                    }
+                } else if port != EVENT_PORT {
                     receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings), AIRPLAY_PORTS).with_info(accessory_info()));
                 }
             }
             StreamKind::Close => {
                 println!("stream {id}: closed");
                 receivers.remove(&id);
+                screens.remove(&id);
                 ports.remove(&id);
+            }
+            StreamKind::Data if screens.contains_key(&id) => {
+                if let Some(screen) = screens.get_mut(&id)
+                    && let Err(e) = screen.push(&frame.bytes)
+                {
+                    println!("stream {id}: implausible screen message {e:?}");
+                    screens.remove(&id);
+                }
             }
             StreamKind::Data if ports.get(&id) == Some(&EVENT_PORT) => {
                 println!("stream {id}: event channel sent {} bytes", frame.bytes.len());

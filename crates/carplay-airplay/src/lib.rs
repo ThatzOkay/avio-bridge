@@ -13,6 +13,7 @@ pub mod info;
 pub mod pair_setup;
 pub mod pair_verify;
 pub mod rtsp;
+pub mod screen;
 pub mod session;
 pub mod session_keys;
 pub mod setup;

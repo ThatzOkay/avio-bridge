@@ -14,7 +14,8 @@ use crate::{
     pair_setup::PairSetup,
     pair_verify::PairVerify,
     rtsp::{self, Request, Response},
-    setup::{self, Peer, Ports},
+    session_keys,
+    setup::{self, Peer, Ports, STREAM_MAIN_SCREEN},
     store::{Identity, Pairings},
 };
 
@@ -42,6 +43,7 @@ pub struct Receiver {
     ports: Ports,
     peer: Option<Peer>,
     info: Option<Info>,
+    screen_key: Option<[u8; 32]>,
 }
 
 fn status(code: u16) -> Response {
@@ -71,6 +73,7 @@ impl Receiver {
             ports,
             peer: None,
             info: None,
+            screen_key: None,
         }
     }
 
@@ -78,6 +81,11 @@ impl Receiver {
     pub fn with_info(mut self, info: Info) -> Self {
         self.info = Some(info);
         self
+    }
+
+    /// The key the screen stream's frames are sealed with, once the phone asked for the screen.
+    pub fn screen_key(&self) -> Option<[u8; 32]> {
+        self.screen_key
     }
 
     /// What the phone said about itself in the session-level SETUP, once it has.
@@ -147,6 +155,21 @@ impl Receiver {
             && let Some(declared) = &self.info
         {
             return (body(PLIST, info::reply(declared)), true);
+        }
+        if request.method == "SETUP"
+            && let Ok(dict) = setup::decode(&request.body)
+            && setup::has_streams(&dict)
+        {
+            let mut accepted = Vec::new();
+            for stream in setup::stream_requests(&dict) {
+                if stream.kind == STREAM_MAIN_SCREEN
+                    && let Some(shared) = self.verify.shared_secret()
+                {
+                    self.screen_key = Some(session_keys::data_stream(&shared, &stream.connection_id, session_keys::DATA_OUT));
+                    accepted.push((stream.kind, self.ports.screen));
+                }
+            }
+            return (body(PLIST, setup::streams_reply(&accepted)), false);
         }
         if request.method == "SETUP"
             && let Ok(dict) = setup::decode(&request.body)

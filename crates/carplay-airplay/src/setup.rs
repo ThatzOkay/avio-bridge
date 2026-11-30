@@ -14,6 +14,8 @@ pub struct Ports {
     pub event: u16,
     pub timing: u16,
     pub keep_alive: u16,
+    /// TCP port for the screen stream's packets.
+    pub screen: u16,
 }
 
 /// What the phone said about itself in the session-level SETUP.
@@ -61,6 +63,52 @@ pub fn peer(dict: &Dictionary) -> Peer {
     }
 }
 
+pub const STREAM_MAIN_SCREEN: u64 = 110;
+
+/// One entry of the stream-level SETUP: its type and the id its keys derive from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamRequest {
+    pub kind: u64,
+    pub connection_id: String,
+}
+
+fn id_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Integer(n)) => n.as_unsigned().map(|u| u.to_string()).or_else(|| n.as_signed().map(|i| (i as u64).to_string())).unwrap_or_default(),
+        Some(Value::String(s)) => s.clone(),
+        _ => "undefined".into(),
+    }
+}
+
+/// The streams a stream-level SETUP asks for.
+pub fn stream_requests(dict: &Dictionary) -> Vec<StreamRequest> {
+    let Some(Value::Array(streams)) = dict.get("streams") else { return Vec::new() };
+    streams
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .map(|s| StreamRequest {
+            kind: s.get("type").and_then(Value::as_unsigned_integer).unwrap_or(0),
+            connection_id: id_text(s.get("streamConnectionID")),
+        })
+        .collect()
+}
+
+/// The answer to a stream-level SETUP: the data port of each stream we take.
+pub fn streams_reply(accepted: &[(u64, u16)]) -> Vec<u8> {
+    let entries = accepted
+        .iter()
+        .map(|&(kind, port)| {
+            let mut d = Dictionary::new();
+            d.insert("type".into(), Value::Integer(kind.into()));
+            d.insert("dataPort".into(), Value::Integer(u64::from(port).into()));
+            Value::Dictionary(d)
+        })
+        .collect();
+    let mut reply = Dictionary::new();
+    reply.insert("streams".into(), Value::Array(entries));
+    encode(reply)
+}
+
 /// The answer to the session-level SETUP.
 pub fn session_reply(peer: &Peer, ports: Ports) -> Vec<u8> {
     let mut reply = Dictionary::new();
@@ -103,7 +151,7 @@ mod tests {
     #[test]
     fn the_reply_names_our_ports_and_features() {
         let dict = decode(&request()).unwrap();
-        let reply = decode(&session_reply(&peer(&dict), Ports { event: 7001, timing: 7002, keep_alive: 7003 })).unwrap();
+        let reply = decode(&session_reply(&peer(&dict), Ports { event: 7001, timing: 7002, keep_alive: 7003, screen: 7010 })).unwrap();
         let port = |k: &str| reply.get(k).and_then(Value::as_unsigned_integer);
         assert_eq!((port("eventPort"), port("timingPort"), port("keepAlivePort")), (Some(7001), Some(7002), Some(7003)));
         assert_eq!(reply.get("enabledFeatures").and_then(Value::as_array).map(Vec::len), Some(2));
@@ -111,7 +159,7 @@ mod tests {
 
     #[test]
     fn no_keep_alive_port_unless_asked() {
-        let reply = decode(&session_reply(&Peer::default(), Ports { event: 1, timing: 2, keep_alive: 3 })).unwrap();
+        let reply = decode(&session_reply(&Peer::default(), Ports { event: 1, timing: 2, keep_alive: 3, screen: 4 })).unwrap();
         assert!(reply.get("keepAlivePort").is_none());
     }
 
@@ -120,6 +168,20 @@ mod tests {
         let mut d = Dictionary::new();
         d.insert("streams".into(), Value::Array(vec![]));
         assert!(has_streams(&d));
+    }
+
+    #[test]
+    fn a_stream_setup_names_its_streams_and_gets_a_data_port() {
+        let mut stream = Dictionary::new();
+        stream.insert("type".into(), Value::Integer(110u64.into()));
+        stream.insert("streamConnectionID".into(), Value::Integer(5557555946782149843u64.into()));
+        let mut d = Dictionary::new();
+        d.insert("streams".into(), Value::Array(vec![Value::Dictionary(stream)]));
+        let requests = stream_requests(&decode(&encode(d)).unwrap());
+        assert_eq!(requests, vec![StreamRequest { kind: 110, connection_id: "5557555946782149843".into() }]);
+        let reply = decode(&streams_reply(&[(110, 7010)])).unwrap();
+        let first = reply["streams"].as_array().unwrap()[0].as_dictionary().unwrap();
+        assert_eq!(first["dataPort"].as_unsigned_integer(), Some(7010));
     }
 
     #[test]
