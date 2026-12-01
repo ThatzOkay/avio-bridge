@@ -11,6 +11,7 @@ use avio_link_proto::{
     Message, decode, encode, payload_len,
     auth::{Key, SEC_NONE, Session, random_nonce},
     commands::{
+        carplay::{COMMAND_TYPE as CARPLAY, CarplayCommand, CarplayState},
         android::{
             COMMAND_TYPE as ANDROID, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneState, armed_count, request_reset,
             reset_pending, session_wanted, set_session_wanted,
@@ -67,10 +68,22 @@ struct PhoneLink {
     to_phone: AsyncMutex<OwnedWriteHalf>,
 }
 
+/// The wireless CarPlay service the control connection drives (`avio-bridge-carplay`); a trait
+/// so this crate stays free of the Bluetooth and I2C code.
+pub trait CarplayService: Send + Sync + 'static {
+    /// Starts a session; frames for Avio (`Stream` payloads) go to `out`. `None` when it cannot start.
+    fn open(&self, out: mpsc::Sender<Vec<u8>>) -> Option<CarplayState>;
+    fn close(&self);
+    fn state(&self) -> CarplayState;
+    /// A `Stream` payload from Avio.
+    fn from_avio(&self, payload: &[u8]);
+}
+
 pub struct TcpServer {
     listener: TcpListener,
     auth: Arc<Auth>,
     phone: Option<Arc<PhoneLink>>,
+    carplay: Option<Arc<dyn CarplayService>>,
 }
 
 /// Binds a listener that only the USB link reaches.
@@ -119,7 +132,7 @@ pub async fn new_tcp_server(
         Err(e) => return Err(e),
     };
 
-    Ok(TcpServer { listener, auth: Arc::new(Auth { key_file, key: Mutex::new(key) }), phone: None })
+    Ok(TcpServer { listener, auth: Arc::new(Auth { key_file, key: Mutex::new(key) }), phone: None, carplay: None })
 }
 
 /// The interface with a directly connected route covering `ip`, from `/proc/net/route`.
@@ -171,6 +184,11 @@ enum Outcome {
     Data(Vec<u8>),
     /// Avio asks for a fresh Android Auto session.
     Open,
+    /// Avio starts or ends a wireless CarPlay session, or sends a frame of one of its streams.
+    CarplayOpen,
+    CarplayState,
+    CarplayClose,
+    CarplayStream(Vec<u8>),
     Close,
 }
 
@@ -237,6 +255,16 @@ impl Auth {
             return Outcome::Open;
         }
 
+        if message.cmd_type == CARPLAY {
+            match CarplayCommand::try_from(message.cmd) {
+                Ok(CarplayCommand::Open) => return Outcome::CarplayOpen,
+                Ok(CarplayCommand::Close) => return Outcome::CarplayClose,
+                Ok(CarplayCommand::Stream) => return Outcome::CarplayStream(message.payload.to_vec()),
+                Ok(CarplayCommand::State) => return Outcome::CarplayState,
+                Err(()) => return Outcome::Answer(None),
+            }
+        }
+
         let mut response = if is_pair {
             // Unpaired: first come, first served, and the socket is bound to the USB link.
             // Paired: only reachable through an authenticated session (a re-key).
@@ -288,6 +316,12 @@ impl TcpServer {
         Ok(self)
     }
 
+    /// Lets Avio start wireless CarPlay sessions and tunnels their streams over the connection.
+    pub fn with_carplay(mut self, service: impl CarplayService) -> Self {
+        self.carplay = Some(Arc::new(service));
+        self
+    }
+
     /// Serves connections until the listener fails. `callback` gets every authenticated
     /// message and may answer with one, which is written back on the same connection.
     pub async fn run(
@@ -302,6 +336,7 @@ impl TcpServer {
             let callback = Arc::clone(&callback);
             let auth = Arc::clone(&self.auth);
             let phone = self.phone.clone();
+            let carplay = self.carplay.clone();
 
             tokio::spawn(async move {
                 // A second handle on the same socket: the halves below cannot set options.
@@ -333,6 +368,9 @@ impl TcpServer {
                 let mut pump: Option<JoinHandle<()>> = None;
                 let mut session = None;
                 let mut watch = tokio::time::interval(Duration::from_millis(500));
+                // Frames of the CarPlay streams for Avio; `carplay_open` once Avio started a session.
+                let (carplay_tx, mut carplay_rx) = mpsc::channel::<Vec<u8>>(64);
+                let mut carplay_open = false;
 
                 loop {
                     let outcome = select! {
@@ -352,6 +390,20 @@ impl TcpServer {
                             }
                             None => break,
                         },
+                        Some(payload) = carplay_rx.recv() => {
+                            let mut message = Message {
+                                proto_version: PROTO_VERSION,
+                                cmd_type: CARPLAY,
+                                cmd: CarplayCommand::Stream as u8,
+                                sec: SEC_NONE,
+                                payload: heapless::Vec::from_slice(&payload).expect("stream frame fits"),
+                            };
+                            let Some(active) = session.as_mut() else { continue };
+                            if active.seal(&mut message).is_err() {
+                                continue;
+                            }
+                            Outcome::Answer(Some(message))
+                        }
                         Some(chunk) = chunks.recv() => {
                             let mut message = Message {
                                 proto_version: PROTO_VERSION,
@@ -396,6 +448,42 @@ impl TcpServer {
                             }
                             Some(message)
                         }
+                        Outcome::CarplayOpen | Outcome::CarplayState => {
+                            let Some(service) = carplay.clone() else { continue };
+                            let (cmd, state) = if matches!(outcome, Outcome::CarplayOpen) {
+                                let tx = carplay_tx.clone();
+                                let state = tokio::task::spawn_blocking(move || service.open(tx)).await.ok().flatten();
+                                carplay_open = state.is_some();
+                                (CarplayCommand::Open, state.unwrap_or(CarplayState::Idle))
+                            } else {
+                                (CarplayCommand::State, service.state())
+                            };
+                            let mut message = Message {
+                                proto_version: PROTO_VERSION,
+                                cmd_type: CARPLAY,
+                                cmd: cmd as u8,
+                                sec: SEC_NONE,
+                                payload: heapless::Vec::from_slice(&[state as u8]).expect("one byte fits"),
+                            };
+                            if session.as_mut().is_some_and(|s| s.seal(&mut message).is_err()) {
+                                continue;
+                            }
+                            Some(message)
+                        }
+                        Outcome::CarplayClose => {
+                            if let Some(service) = &carplay {
+                                service.close();
+                            }
+                            carplay_open = false;
+                            continue;
+                        }
+                        Outcome::CarplayStream(payload) => {
+                            // Frames before `Open` belong to no session.
+                            if let Some(service) = carplay.as_ref().filter(|_| carplay_open) {
+                                service.from_avio(&payload);
+                            }
+                            continue;
+                        }
                         Outcome::Data(bytes) => {
                             // Bytes before `Open` belong to no session.
                             let Some(link) = phone.as_ref().filter(|_| pump.is_some()) else { continue };
@@ -422,6 +510,10 @@ impl TcpServer {
                 }
 
                 reader.abort();
+                if let Some(service) = carplay.as_ref().filter(|_| carplay_open) {
+                    // The CarPlay session ended with the connection.
+                    service.close();
+                }
                 if let Some(pump) = pump {
                     pump.abort();
                     // The Android Auto session ended with the connection.

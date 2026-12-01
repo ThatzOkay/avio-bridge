@@ -1,0 +1,198 @@
+//! The wireless CarPlay service the control channel drives (`CarplayCommand`): while a session
+//! is wanted it announces the Bluetooth services, runs the iAP2 session with the phone and
+//! tunnels every connection the phone then makes to the AirPlay port as `Stream` frames.
+//!
+//! Frames for Avio go out through the channel given to [`open`]; frames from Avio come in
+//! through [`from_avio`]. The listeners are started once and stay; they drop what connects
+//! while no session is wanted.
+
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    sync::{
+        Mutex, Once,
+        atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering},
+    },
+    thread,
+};
+
+use avio_bridge_bt::{rfcomm::Listener, sdp};
+use avio_link_proto::commands::carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind};
+use tokio::sync::mpsc::Sender;
+
+use crate::{accessory, mfi::ChipAuth, session};
+
+const IAP_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
+const CARPLAY_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
+const IAP_CHANNEL: u8 = 3;
+const CARPLAY_CHANNEL: u8 = 5;
+const NAME: &str = "Avio";
+
+static WANTED: AtomicBool = AtomicBool::new(false);
+static STATE: AtomicU8 = AtomicU8::new(CarplayState::Idle as u8);
+static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+static START: Once = Once::new();
+static OUT: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
+static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
+/// Write halves of the tunnelled connections.
+static STREAMS: Mutex<Option<HashMap<u16, TcpStream>>> = Mutex::new(None);
+
+pub fn state() -> CarplayState {
+    CarplayState::from_u8(STATE.load(Ordering::Acquire))
+}
+
+fn set_state(state: CarplayState) {
+    STATE.store(state as u8, Ordering::Release);
+}
+
+fn log(line: &str) {
+    eprintln!("carplay: {line}");
+}
+
+fn streams<T>(op: impl FnOnce(&mut HashMap<u16, TcpStream>) -> T) -> T {
+    op(STREAMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Sends one `Stream` payload to Avio, waiting while its channel is full. False when nobody listens.
+fn to_avio(stream: &Stream) -> bool {
+    let out = OUT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    out.is_some_and(|out| out.blocking_send(stream.encode()).is_ok())
+}
+
+/// Starts a session: announces the Bluetooth services and waits for the phone. Frames for Avio
+/// go to `out`. Answers the state.
+pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
+    close();
+    let acc = accessory::discover(NAME)?;
+    START.call_once(|| start_listeners(acc.clone()));
+    let mut records = Vec::new();
+    for (uuid, channel, name) in [(IAP_UUID, IAP_CHANNEL, "Wireless iAP"), (CARPLAY_UUID, CARPLAY_CHANNEL, "Wireless CarPlay")] {
+        let uuid = sdp::parse_uuid(uuid).expect("constant uuid");
+        records.push(sdp::register(&sdp::Record { uuid, channel, name })?);
+    }
+    *RECORDS.lock().unwrap_or_else(|e| e.into_inner()) = records;
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+    WANTED.store(true, Ordering::Release);
+    set_state(CarplayState::Waiting);
+    Ok(state())
+}
+
+/// Ends the session: drops the Bluetooth records and every tunnelled connection.
+pub fn close() {
+    WANTED.store(false, Ordering::Release);
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for (_, stream) in streams(std::mem::take) {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    set_state(CarplayState::Idle);
+}
+
+/// A `Stream` payload from Avio.
+pub fn from_avio(payload: &[u8]) {
+    let Some(stream) = Stream::decode(payload) else { return };
+    match stream.kind {
+        StreamKind::Data => {
+            let Some(mut socket) = streams(|s| s.get(&stream.id).and_then(|s| s.try_clone().ok())) else { return };
+            if socket.write_all(stream.bytes).is_err() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+        StreamKind::Close => {
+            if let Some(socket) = streams(|s| s.remove(&stream.id)) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+        StreamKind::Open => {}
+    }
+}
+
+fn start_listeners(acc: session::Accessory) {
+    let iap_acc = acc.clone();
+    thread::spawn(move || accept_iap(&iap_acc));
+    thread::spawn(accept_carplay_channel);
+    thread::spawn(move || accept_airplay(acc.port as u16));
+}
+
+fn accept_iap(acc: &session::Accessory) {
+    let listener = match Listener::bind(IAP_CHANNEL) {
+        Ok(l) => l,
+        Err(e) => return log(&format!("iAP channel {IAP_CHANNEL}: {e}")),
+    };
+    while let Ok((fd, peer)) = listener.accept() {
+        if !WANTED.load(Ordering::Acquire) {
+            continue;
+        }
+        log(&format!("iAP connection from {peer}"));
+        set_state(CarplayState::Connected);
+        let result = session::run(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+        log(&format!("iAP session ended: {result:?}"));
+        if WANTED.load(Ordering::Acquire) {
+            set_state(CarplayState::Waiting);
+        }
+    }
+}
+
+/// The phone connects here too but nothing is spoken on it; keep the connection open.
+fn accept_carplay_channel() {
+    let Ok(listener) = Listener::bind(CARPLAY_CHANNEL) else { return log("CarPlay channel busy") };
+    let mut held = Vec::new();
+    while let Ok((fd, peer)) = listener.accept() {
+        log(&format!("CarPlay channel connection from {peer}"));
+        held.push(fd);
+    }
+}
+
+fn accept_airplay(port: u16) {
+    let listener = match TcpListener::bind(("::", port)) {
+        Ok(l) => l,
+        Err(e) => return log(&format!("AirPlay port {port}: {e}")),
+    };
+    while let Ok((socket, peer)) = listener.accept() {
+        if !WANTED.load(Ordering::Acquire) {
+            continue;
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        log(&format!("AirPlay connection {id} from {peer}"));
+        let _ = socket.set_nodelay(true);
+        let Ok(mut reader) = socket.try_clone() else { continue };
+        streams(|s| s.insert(id, socket));
+        if !to_avio(&Stream { id, kind: StreamKind::Open, bytes: &port.to_le_bytes() }) {
+            streams(|s| s.remove(&id));
+            continue;
+        }
+        thread::spawn(move || {
+            let mut buf = vec![0u8; MAX_STREAM_DATA];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if !to_avio(&Stream { id, kind: StreamKind::Data, bytes: &buf[..n] }) {
+                    break;
+                }
+            }
+            if streams(|s| s.remove(&id)).is_some() {
+                to_avio(&Stream { id, kind: StreamKind::Close, bytes: &[] });
+            }
+        });
+    }
+}
+
+/// The service as the control server drives it.
+pub struct Control;
+
+impl avio_link_tcp::CarplayService for Control {
+    fn open(&self, out: Sender<Vec<u8>>) -> Option<CarplayState> {
+        open(out).inspect_err(|e| log(&format!("open: {e}"))).ok()
+    }
+
+    fn close(&self) {
+        close();
+    }
+
+    fn state(&self) -> CarplayState {
+        state()
+    }
+
+    fn from_avio(&self, payload: &[u8]) {
+        from_avio(payload);
+    }
+}

@@ -18,7 +18,10 @@ use avio_link_proto::{
     commands::mfi::{COMMAND_TYPE, MfiCommand},
 };
 
+pub mod accessory;
 pub mod mfi;
+pub mod service;
+pub mod session;
 
 /// Apple's USB vendor id; the Android bridge ignores these devices.
 pub const APPLE_VID: u16 = 0x05ac;
@@ -50,6 +53,7 @@ fn execute(command: MfiCommand, payload: &[u8]) -> Result<Vec<u8>, mfi::MfiError
     match command {
         MfiCommand::Certificate => chip.certificate(),
         MfiCommand::Sign => chip.sign(payload),
+        MfiCommand::ProtocolMajor => chip.protocol_major().map(|major| vec![major]),
     }
 }
 

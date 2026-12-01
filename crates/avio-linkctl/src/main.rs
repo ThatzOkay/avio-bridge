@@ -7,6 +7,8 @@
 //! Android:    `phone` (state of the phone side), `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
 //!             tunnel and prints what the phone answers)
+//! CarPlay:    `carplay` (starts a wireless session and prints the phone's connections and what
+//!             it sends through the tunnel until interrupted; answers nothing)
 //! Apple:      `mfi-cert` (the MFi chip's certificate, hex), `mfi-sign [CHALLENGE_HEX]` (a
 //!             signature over the challenge, default 20 bytes `00 01 .. 13`, hex)
 //!
@@ -14,16 +16,24 @@
 //! command except `pair` authenticates first, as Avio does when the dongle is plugged in.
 
 use std::{
+    collections::HashMap,
     io::{ErrorKind, Read, Write},
     path::PathBuf,
     process::exit,
+    sync::Arc,
     time::Duration,
 };
 
+use carplay_airplay::{
+    auth_setup::MfiSigner,
+    session::Receiver,
+    store::{Identity, Pairings},
+};
 use avio_link_proto::{
     auth::Key,
     client::{Connection, Init},
     commands::android::{self, AndroidCommand, PhoneState},
+    commands::carplay::{MAX_STREAM_DATA, StreamKind},
     commands::mfi::{self, MfiCommand},
     commands::system::{self, SystemCommand},
 };
@@ -31,7 +41,7 @@ use avio_link_proto::{
 const DEFAULT_ADDR: &str = "10.10.10.1:42069";
 
 fn usage() -> ! {
-    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data|mfi-cert|mfi-sign [CHALLENGE_HEX]");
+    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|uptime|reboot|phone|reset|data|carplay|mfi-cert|mfi-sign [CHALLENGE_HEX]");
     exit(2);
 }
 
@@ -84,7 +94,7 @@ fn main() {
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
-        "data" => (0, 0),
+        "data" | "carplay" => (0, 0),
         "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
         "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
@@ -124,6 +134,9 @@ fn main() {
 
     if command == "data" {
         return data(dongle);
+    }
+    if command == "carplay" {
+        return carplay(dongle);
     }
 
     // A command that is unknown or fails on the dongle gets no answer, so a timeout says so.
@@ -173,4 +186,75 @@ fn data(mut dongle: Connection) {
         println!("no answer within 5 s");
     }
     exit(0);
+}
+
+/// The MFi chip on the dongle, as the AirPlay layer's signer.
+struct Chip<'a>(&'a mut Connection);
+
+impl Chip<'_> {
+    fn ask(&mut self, cmd: MfiCommand, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let answer = self.0.request(mfi::COMMAND_TYPE, cmd as u8, payload).map_err(|e| e.to_string())?;
+        Ok(answer.payload.to_vec())
+    }
+}
+
+impl MfiSigner for Chip<'_> {
+    fn certificate(&mut self) -> Result<Vec<u8>, String> {
+        self.ask(MfiCommand::Certificate, &[])
+    }
+
+    fn sign(&mut self, digest: &[u8]) -> Result<Vec<u8>, String> {
+        self.ask(MfiCommand::Sign, digest)
+    }
+
+    fn protocol_major(&mut self) -> Result<u8, String> {
+        self.ask(MfiCommand::ProtocolMajor, &[])?.first().copied().ok_or_else(|| "empty answer".into())
+    }
+}
+
+/// What Avio does for wireless CarPlay: open a session and be the AirPlay receiver for the
+/// phone's connections, signing with the dongle's MFi chip.
+fn carplay(mut dongle: Connection) {
+    let state = dongle.open_carplay().unwrap_or_else(|e| fail("open", e));
+    println!("session: {state:?}; connect the phone over Bluetooth");
+    dongle.set_timeout(Duration::from_secs(3600)).ok();
+    let identity = Arc::new(Identity::generate());
+    let pairings = Arc::new(Pairings::new());
+    let mut receivers: HashMap<u16, Receiver> = HashMap::new();
+    loop {
+        let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
+        let id = frame.id;
+        match frame.kind {
+            StreamKind::Open => {
+                println!("stream {id}: the phone connected");
+                receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings)));
+            }
+            StreamKind::Close => {
+                println!("stream {id}: closed");
+                receivers.remove(&id);
+            }
+            StreamKind::Data => {
+                let Some(receiver) = receivers.get_mut(&id) else { continue };
+                match receiver.feed(&frame.bytes, &mut Chip(&mut dongle)) {
+                    Ok(out) => {
+                        for chunk in out.send.chunks(MAX_STREAM_DATA) {
+                            dongle.send_stream(id, StreamKind::Data, chunk).unwrap_or_else(|e| fail("send", e));
+                        }
+                        for request in out.requests {
+                            let text = String::from_utf8_lossy(&request.body[..request.body.len().min(200)]).into_owned();
+                            println!("stream {id}: {} {} {:?} body {} bytes {text:?}", request.method, request.path, request.headers, request.body.len());
+                        }
+                        if receiver.encrypted() {
+                            println!("stream {id}: encrypted channel up");
+                        }
+                    }
+                    Err(e) => {
+                        println!("stream {id}: {e}");
+                        receivers.remove(&id);
+                        dongle.send_stream(id, StreamKind::Close, &[]).unwrap_or_else(|e| fail("send", e));
+                    }
+                }
+            }
+        }
+    }
 }

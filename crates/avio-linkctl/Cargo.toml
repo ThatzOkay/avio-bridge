@@ -6,3 +6,4 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 avio-link-proto = { path = "../avio-link-proto" }
+carplay-airplay = { path = "../carplay-airplay" }
