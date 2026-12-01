@@ -24,3 +24,7 @@ Parts of this work are based on LIVI:
 
 The files that carry LIVI's SPDX header or the line "Based on LIVI by Lasse Heitgres" are the ones that
 contain parts of it. Anything that distributes or embeds this work keeps that line in its About screen.
+
+The wireless Android Auto Bluetooth messages follow WirelessAndroidAutoDongle by Nisarg Jhaveri
+(https://github.com/nisargjhaveri/WirelessAndroidAutoDongle, MIT License, Copyright (c) 2023 Nisarg
+Jhaveri). Only its message identifiers and field layout were used; no code was copied.
