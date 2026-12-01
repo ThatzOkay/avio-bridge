@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/ThatzOkay/avio-bridge/releases/tag/v0.2.0) - 2026-12-01
+
+### Added
+
+- *(carplay)* wired CarPlay over usbmux for iPhones before iOS 17, with video, touch and audio
+- *(carplay)* wireless CarPlay accessory: iAP2 over Bluetooth, AirPlay pairing and encrypted channels through the tunnel, screen, audio and touch
+- *(android)* wireless Android Auto: Hands-Free service, handshake and Wi-Fi relay
+- *(bt)* the bridge brings up the Bluetooth stack itself (dbus-daemon, hcid, device class) and drops the key of a phone that forgot the dongle
+- *(bt)* pairing agent over D-Bus and a paired-device store
+- *(linkctl)* carplay command, AirPlay pairing through the tunnel, AAC-LC audio probe
+
+### Fixed
+
+- *(android)* announce the wireless services from start
+
 ## [0.1.0](https://github.com/ThatzOkay/avio-bridge/releases/tag/v0.1.0) - 2026-12-01
 
 ### Added
