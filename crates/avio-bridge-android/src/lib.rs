@@ -9,6 +9,7 @@
 //! offline, or a new Android Auto VERSION_REQUEST arrives on a live session) the phone
 //! is reset and re-armed, so every host session meets a fresh phone session.
 
+mod hfp;
 mod wireless;
 
 use std::{
