@@ -5,6 +5,10 @@
 # Only `avio-bridge` has a GitHub release and the plain `v0.2.0` tag.
 [workspace]
 publish = false
+# Nothing is on crates.io: take the last released version of every crate from its git tag. Without
+# this release-pr asks the registry, finds no package and treats every crate as never released, so
+# it opens no release PR however many feat commits there are.
+git_only = true
 git_release_enable = false
 git_tag_enable = true
 git_tag_name = "{{ package }}-v{{ version }}"
