@@ -24,9 +24,13 @@ use std::{
 
 use avio_bridge_bt::{rfcomm::Listener, sdp};
 
+use crate::hfp;
+
 /// The service the phone looks for on a head unit.
 pub const AA_UUID: &str = "4de17a00-52cb-11e6-bdf4-0800200c9a66";
 pub const CHANNEL: u8 = 8;
+/// RFCOMM channel of our Hands-Free service; 3 and 5 are the CarPlay bridge's.
+const HANDS_FREE_CHANNEL: u8 = 7;
 /// TCP port the phone connects to once it is on the Wi-Fi.
 pub const TCP_PORT: u16 = 5277;
 const NAME: &str = "Android Auto Wireless";
@@ -179,28 +183,35 @@ fn log(line: &str) {
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
-static RECORD: Mutex<Option<sdp::Registration>> = Mutex::new(None);
+static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
 /// The phone's TCP connection, waiting for the relay to take it.
 static PHONE: Mutex<Option<TcpStream>> = Mutex::new(None);
 
 /// Announces the Android Auto service over Bluetooth while a session is wanted, and stops when it is not.
 pub fn set_wanted(wanted: bool) {
     WANTED.store(wanted, Ordering::Release);
-    let mut record = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     if !wanted {
-        *record = None;
+        records.clear();
         PHONE.lock().unwrap_or_else(|e| e.into_inner()).take();
         return;
     }
     START.call_once(|| {
         thread::spawn(accept_bluetooth);
         thread::spawn(accept_tcp);
+        thread::spawn(accept_hands_free);
     });
-    if record.is_none() {
+    if records.is_empty() {
         let Some(uuid) = sdp::parse_uuid(AA_UUID) else { return };
-        match sdp::register(&sdp::Record { uuid, channel: CHANNEL, name: NAME }) {
-            Ok(registration) => *record = Some(registration),
-            Err(e) => log(&format!("SDP record: {e}")),
+        let registered = [
+            sdp::register(&sdp::Record { uuid, channel: CHANNEL, name: NAME }),
+            sdp::register_hands_free(HANDS_FREE_CHANNEL, "Hands-Free"),
+        ];
+        for result in registered {
+            match result {
+                Ok(registration) => records.push(registration),
+                Err(e) => log(&format!("SDP record: {e}")),
+            }
         }
     }
 }
@@ -255,6 +266,27 @@ fn set_read_timeout(file: &File, timeout: Duration) -> io::Result<()> {
         )
     };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// The phone's Hands-Free gateway connects here once it has seen our Hands-Free record.
+fn accept_hands_free() {
+    let listener = match Listener::bind(HANDS_FREE_CHANNEL) {
+        Ok(l) => l,
+        Err(e) => return log(&format!("RFCOMM channel {HANDS_FREE_CHANNEL}: {e}")),
+    };
+    while let Ok((fd, peer)) = listener.accept() {
+        if !WANTED.load(Ordering::Acquire) {
+            continue;
+        }
+        log(&format!("hands-free connection from {peer}"));
+        thread::spawn(move || {
+            let peer = peer.to_string();
+            match hfp::serve(File::from(fd), &peer, &log) {
+                Ok(()) => log(&format!("{peer}: hands-free link closed")),
+                Err(e) => log(&format!("{peer}: hands-free: {e}")),
+            }
+        });
+    }
 }
 
 fn accept_tcp() {
