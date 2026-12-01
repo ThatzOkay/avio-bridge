@@ -28,8 +28,13 @@ changelog_include = [
   "avio-link-tcp",
   "avio-link-web",
   "avio-bridge-core",
+  "avio-bridge-bt",
   "avio-bridge-android",
   "avio-bridge-carplay",
+  "avio-usbmux",
+  "carplay-airplay",
+  "iap2-csm",
+  "iap2-link",
   "avio-linkctl",
 ]
 
@@ -59,4 +64,24 @@ version_group = "avio-bridge"
 
 [[package]]
 name = "avio-linkctl"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-bridge-bt"
+version_group = "avio-bridge"
+
+[[package]]
+name = "avio-usbmux"
+version_group = "avio-bridge"
+
+[[package]]
+name = "carplay-airplay"
+version_group = "avio-bridge"
+
+[[package]]
+name = "iap2-csm"
+version_group = "avio-bridge"
+
+[[package]]
+name = "iap2-link"
 version_group = "avio-bridge"
