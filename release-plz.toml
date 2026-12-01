@@ -1,9 +1,13 @@
-# One version for the whole workspace, one tag and GitHub release per version (`v0.2.0`).
+# One version for the whole workspace, one GitHub release per version (`v0.2.0`).
 # Nothing is published to crates.io; the release carries the dongle binaries instead.
+# Every crate gets a tag (`<crate>-v0.2.0`): without one release-plz has no baseline to
+# compare a crate against and sees "no changes", so no release PR is ever opened.
+# Only `avio-bridge` has a GitHub release and the plain `v0.2.0` tag.
 [workspace]
 publish = false
 git_release_enable = false
-git_tag_enable = false
+git_tag_enable = true
+git_tag_name = "{{ package }}-v{{ version }}"
 changelog_update = false
 
 [[package]]
