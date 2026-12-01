@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 avio-bridge-android = { path = "../avio-bridge-android" }
+avio-bridge-bt = { path = "../avio-bridge-bt" }
 avio-bridge-carplay = { path = "../avio-bridge-carplay" }
 avio-bridge-core = { path = "../avio-bridge-core" }
 avio-link-tcp = { path = "../avio-link-tcp" }

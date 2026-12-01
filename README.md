@@ -35,8 +35,13 @@ equivalent rule itself); install steps are in the file.
 
 Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI, GPL-3.0-or-later): the MFi coprocessor
 register map and timings in `avio-bridge-carplay` and the AirPlay receiver in `carplay-airplay` (pairing, the
-encrypted control and event channels, the screen, audio and touch layouts). LIVI's NOTICE asks that this attribution stays in the
+encrypted control and event channels, the screen, audio and touch layouts), and the hands-free exchange for
+wireless Android Auto in `avio-bridge-android`. LIVI's NOTICE asks that this attribution stays in the
 documentation and in an About screen of anything that uses its code; the exact terms are in `NOTICE`.
+
+The Bluetooth messages and numbers of wireless Android Auto (the `WifiStartRequest` / `WifiInfoResponse`
+exchange on RFCOMM channel 8) follow `WirelessAndroidAutoDongle` by Nisarg Jhaveri
+(https://github.com/nisargjhaveri/WirelessAndroidAutoDongle, MIT); no code was taken from it.
 
 ## License
 
