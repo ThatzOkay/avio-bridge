@@ -6,7 +6,9 @@ license = "GPL-3.0-or-later"
 description = "Android Auto relay of the avio-link bridge: AOA handshake and bulk copy"
 
 [dependencies]
+avio-bridge-bt = { path = "../avio-bridge-bt" }
 avio-bridge-core = { path = "../avio-bridge-core" }
 avio-link-proto = { path = "../avio-link-proto" }
 futures-lite = "2.6.1"
+libc = "0.2"
 nusb = "0.2.9"

@@ -7,3 +7,4 @@ description = "Bluetooth plumbing for the avio-link dongle: SDP records on BlueZ
 
 [dependencies]
 libc = "0.2"
+zbus = "5"

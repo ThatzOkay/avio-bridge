@@ -17,6 +17,8 @@ pub const UUID_L2CAP: u16 = 0x0100;
 pub const UUID_RFCOMM: u16 = 0x0003;
 pub const UUID_BROWSE_ROOT: u16 = 0x1002;
 pub const UUID_SERIAL_PORT: u16 = 0x1101;
+pub const UUID_HANDSFREE: u16 = 0x111e;
+const UUID_GENERIC_AUDIO: u16 = 0x1203;
 
 /// A serial-port style service on an RFCOMM channel.
 pub struct Record<'a> {
@@ -92,14 +94,44 @@ pub struct Registration {
     pub handle: u32,
 }
 
+/// The record of a Hands-Free unit (HFP 1.6) on an RFCOMM channel: what makes a phone treat the device
+/// as a car kit and connect its audio gateway to it.
+pub fn encode_hands_free(channel: u8, name: &str) -> Vec<u8> {
+    use element::*;
+    let protocol = seq(&[seq(&uuid16(UUID_L2CAP)), seq(&[uuid16(UUID_RFCOMM), uint8(channel)].concat())].concat());
+    let profile = seq(&seq(&[uuid16(UUID_HANDSFREE), uint16(0x0106)].concat()));
+    let attributes = [
+        (0x0001u16, seq(&[uuid16(UUID_HANDSFREE), uuid16(UUID_GENERIC_AUDIO)].concat())),
+        (0x0004, protocol),
+        (0x0005, seq(&uuid16(UUID_BROWSE_ROOT))),
+        (0x0009, profile),
+        (0x0100, text(name)),
+        (0x0311, uint16(0x0010)),
+    ];
+    let mut body = Vec::new();
+    for (id, value) in attributes {
+        body.extend_from_slice(&uint16(id));
+        body.extend_from_slice(&value);
+    }
+    seq(&body)
+}
+
 /// Registers one record; the returned handle is the one sdpd assigned.
 pub fn register(record: &Record) -> io::Result<Registration> {
+    register_encoded(&encode(record))
+}
+
+/// Registers a Hands-Free unit's record.
+pub fn register_hands_free(channel: u8, name: &str) -> io::Result<Registration> {
+    register_encoded(&encode_hands_free(channel, name))
+}
+
+fn register_encoded(body: &[u8]) -> io::Result<Registration> {
     let mut socket = UnixStream::connect(SDP_SOCKET)?;
-    let body = encode(record);
     let mut request = vec![SDP_SVC_REGISTER_REQ, 0, 1];
     request.extend_from_slice(&((body.len() + 1) as u16).to_be_bytes());
     request.push(0); // flags: not persistent, not a device record
-    request.extend_from_slice(&body);
+    request.extend_from_slice(body);
     socket.write_all(&request)?;
 
     let mut header = [0u8; HEADER];
@@ -153,5 +185,15 @@ mod tests {
         // first pair: attribute 0x0001, a sequence holding the 128-bit UUID
         assert_eq!(bytes[2..5], [0x09, 0x00, 0x01]);
         assert_eq!(bytes[5..8], [0x35, 17, 0x1c]);
+    }
+
+    #[test]
+    fn the_hands_free_record_names_the_profile_and_channel() {
+        let record = encode_hands_free(7, "HF");
+        // Class list (0x111e, 0x1203), RFCOMM channel 7, profile 0x111e version 1.6.
+        let has = |needle: &[u8]| record.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&[0x19, 0x11, 0x1e, 0x19, 0x12, 0x03]));
+        assert!(has(&[0x19, 0x00, 0x03, 0x08, 0x07]));
+        assert!(has(&[0x19, 0x11, 0x1e, 0x09, 0x01, 0x06]));
     }
 }
