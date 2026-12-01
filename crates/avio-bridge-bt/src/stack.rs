@@ -4,6 +4,9 @@
 //! phone that forgot the dongle is dropped so it can pair again. Pairing answers come from
 //! [`crate::agent`] and the paired devices survive reboots through [`crate::store`].
 //!
+//! With BlueZ 5 the same job is done with `bluetoothd`; which one is used follows the rootfs
+//! ([`crate::backend`]).
+//!
 //! The adapter itself (`hci0`: firmware patch, `hciconfig up`) is attached by the rootfs
 //! scripts; this waits for it. A stack that is already running (an older rootfs that still
 //! starts `bluetoothDaemon`) is left alone and only supervised.
@@ -19,6 +22,8 @@ use std::{
 };
 
 use crate::{
+    backend::{self, Backend},
+    bluez5,
     hci::{self, Event, Hci},
     rfcomm::Address,
     store,
@@ -43,6 +48,7 @@ pub struct Config {
     pub sdp_socket: PathBuf,
     pub dbus_daemon: PathBuf,
     pub hcid: PathBuf,
+    pub bluetoothd: PathBuf,
 }
 
 impl Default for Config {
@@ -52,8 +58,14 @@ impl Default for Config {
             class: CAR_KIT_CLASS,
             dbus_socket: "/var/run/dbus/system_bus_socket".into(),
             sdp_socket: "/var/run/sdp".into(),
-            dbus_daemon: "/usr/sbin/dbus-daemon".into(),
+            // Buildroot installs dbus-daemon in /usr/bin, the stock rootfs in /usr/sbin.
+            dbus_daemon: ["/usr/bin/dbus-daemon", "/usr/sbin/dbus-daemon"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .unwrap_or("/usr/sbin/dbus-daemon")
+                .into(),
             hcid: "/usr/sbin/hcid".into(),
+            bluetoothd: "/usr/libexec/bluetooth/bluetoothd".into(),
         }
     }
 }
@@ -101,15 +113,30 @@ impl Supervisor {
             let _ = fs::remove_file(&self.config.dbus_socket);
             self.dbus = start("dbus-daemon", Command::new(&self.config.dbus_daemon).args(["--system", "--nofork"]));
         }
-        if alive(&self.config.dbus_socket) && !alive(&self.config.sdp_socket) && !running(&mut self.hcid) {
-            // The flags of the stock daemon: no fork, experimental features, ACL MTU 8196.
-            self.hcid = start("hcid", Command::new(&self.config.hcid).args(["-x", "-n", "-m", "8196"]));
-        }
-        if !alive(&self.config.sdp_socket) {
+        let ready = match backend::current() {
+            Backend::Bluez4 => {
+                if alive(&self.config.dbus_socket) && !alive(&self.config.sdp_socket) && !running(&mut self.hcid) {
+                    // The flags of the stock daemon: no fork, experimental features, ACL MTU 8196.
+                    self.hcid = start("hcid", Command::new(&self.config.hcid).args(["-x", "-n", "-m", "8196"]));
+                }
+                alive(&self.config.sdp_socket)
+            }
+            Backend::Bluez5 => {
+                let present = alive(&self.config.dbus_socket) && bluez5::bluetoothd_present();
+                if alive(&self.config.dbus_socket) && !present && !running(&mut self.hcid) {
+                    self.hcid = start("bluetoothd", Command::new(&self.config.bluetoothd).arg("-n"));
+                }
+                present
+            }
+        };
+        if !ready {
             return;
         }
 
-        self.keep_visible();
+        // bluetoothd keeps its own class (main.conf) and scan mode (bluez5::run).
+        if backend::current() == Backend::Bluez4 {
+            self.keep_visible();
+        }
         if !self.monitoring {
             self.monitoring = true;
             let adapter = self.config.adapter;
@@ -233,7 +260,7 @@ fn monitor(adapter: u16, address: String) {
                 }
             };
             let Some(phone) = hci::parse_event(&packet).and_then(|event| tracker.on_event(event)) else { continue };
-            match store::forget(Path::new(store::LIVE_DIR), Path::new(store::FLASH_DIR), &address, &phone.to_string()) {
+            match store::forget_device(&address, &phone.to_string()) {
                 Ok(true) => eprintln!("bt: {phone} lost our pairing key, forgot its key so it can pair again"),
                 Ok(false) => {}
                 Err(e) => eprintln!("bt: cannot forget the key of {phone}: {e}"),
