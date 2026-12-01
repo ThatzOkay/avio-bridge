@@ -3,6 +3,10 @@
 //! sdpd removes a record when the connection that registered it closes, so a [`Registration`]
 //! must stay alive as long as the service is offered.
 
+use crate::{
+    backend::{self, Backend},
+    bluez5,
+};
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
@@ -90,8 +94,24 @@ pub fn encode(record: &Record) -> Vec<u8> {
 
 /// Keeps the registered records alive.
 pub struct Registration {
-    socket: UnixStream,
+    owner: Owner,
+    /// The record handle sdpd assigned (0 with BlueZ 5, which does not tell).
     pub handle: u32,
+}
+
+enum Owner {
+    /// BlueZ 4: sdpd removes the record when this connection closes.
+    Sdpd(UnixStream),
+    /// BlueZ 5: the profile on this RFCOMM channel, unregistered on drop.
+    Bluez5(u8),
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Owner::Bluez5(channel) = self.owner {
+            bluez5::withdraw(channel);
+        }
+    }
 }
 
 /// The record of a Hands-Free unit (HFP 1.6) on an RFCOMM channel: what makes a phone treat the device
@@ -116,14 +136,26 @@ pub fn encode_hands_free(channel: u8, name: &str) -> Vec<u8> {
     seq(&body)
 }
 
-/// Registers one record; the returned handle is the one sdpd assigned.
+/// Registers one record; with BlueZ 4 the returned handle is the one sdpd assigned.
 pub fn register(record: &Record) -> io::Result<Registration> {
-    register_encoded(&encode(record))
+    match backend::current() {
+        Backend::Bluez4 => register_encoded(&encode(record)),
+        Backend::Bluez5 => Ok(offer(bluez5::serial_service(&record.uuid, record.channel, record.name))),
+    }
 }
 
 /// Registers a Hands-Free unit's record.
 pub fn register_hands_free(channel: u8, name: &str) -> io::Result<Registration> {
-    register_encoded(&encode_hands_free(channel, name))
+    match backend::current() {
+        Backend::Bluez4 => register_encoded(&encode_hands_free(channel, name)),
+        Backend::Bluez5 => Ok(offer(bluez5::hands_free_service(channel, name))),
+    }
+}
+
+fn offer(service: bluez5::Service) -> Registration {
+    let channel = service.channel;
+    bluez5::offer(service);
+    Registration { owner: Owner::Bluez5(channel), handle: 0 }
 }
 
 fn register_encoded(body: &[u8]) -> io::Result<Registration> {
@@ -142,13 +174,17 @@ fn register_encoded(body: &[u8]) -> io::Result<Registration> {
         return Err(io::Error::other(format!("sdpd refused the record (pdu {:#04x}, {:02x?})", header[0], rest)));
     }
     let handle = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-    Ok(Registration { socket, handle })
+    Ok(Registration { owner: Owner::Sdpd(socket), handle })
 }
 
 impl Registration {
-    /// The connection that owns the record, for callers that want to detect sdpd going away.
-    pub fn socket(&self) -> &UnixStream {
-        &self.socket
+    /// The connection that owns the record, for callers that want to detect sdpd going away
+    /// (BlueZ 4 only).
+    pub fn socket(&self) -> Option<&UnixStream> {
+        match &self.owner {
+            Owner::Sdpd(socket) => Some(socket),
+            Owner::Bluez5(_) => None,
+        }
     }
 }
 

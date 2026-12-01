@@ -9,6 +9,11 @@
 
 use std::{thread, time::Duration};
 
+use crate::{
+    backend::{self, Backend},
+    bluez5,
+};
+
 use zbus::{
     blocking::{Connection, Proxy},
     interface,
@@ -85,6 +90,9 @@ fn register(connection: &Connection) -> zbus::Result<Registration> {
 /// Keeps the agent registered for as long as the process lives: `hcid` forgets it when it restarts, so
 /// the registration is renewed whenever it is gone.
 pub fn run() {
+    if backend::current() == Backend::Bluez5 {
+        return bluez5::run();
+    }
     let mut connection = None;
     let mut last = String::new();
     loop {

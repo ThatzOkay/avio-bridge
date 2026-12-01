@@ -2,8 +2,14 @@
 
 use std::{
     io,
+    sync::{Mutex, mpsc::Receiver},
     mem::{size_of, zeroed},
     os::fd::{FromRawFd, OwnedFd},
+};
+
+use crate::{
+    backend::{self, Backend},
+    bluez5,
 };
 
 const AF_BLUETOOTH: libc::c_int = 31;
@@ -36,8 +42,15 @@ impl std::fmt::Debug for Address {
 }
 
 pub struct Listener {
-    fd: OwnedFd,
+    inner: Inner,
     pub channel: u8,
+}
+
+enum Inner {
+    /// BlueZ 4: a kernel socket bound to the channel.
+    Kernel(OwnedFd),
+    /// BlueZ 5: `bluetoothd` listens and hands the connections over.
+    Bluez5(Mutex<Receiver<(OwnedFd, Address)>>),
 }
 
 fn last_error<T>() -> io::Result<T> {
@@ -47,6 +60,13 @@ fn last_error<T>() -> io::Result<T> {
 impl Listener {
     /// Listens on one RFCOMM channel of any local adapter.
     pub fn bind(channel: u8) -> io::Result<Self> {
+        match backend::current() {
+            Backend::Bluez4 => Self::bind_kernel(channel),
+            Backend::Bluez5 => Ok(Self { inner: Inner::Bluez5(Mutex::new(bluez5::subscribe(channel))), channel }),
+        }
+    }
+
+    fn bind_kernel(channel: u8) -> io::Result<Self> {
         // SAFETY: plain socket(2); the descriptor is owned right below.
         let raw = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, BTPROTO_RFCOMM) };
         if raw < 0 {
@@ -66,18 +86,25 @@ impl Listener {
         if unsafe { libc::listen(raw, 4) } < 0 {
             return last_error();
         }
-        Ok(Self { fd, channel })
+        Ok(Self { inner: Inner::Kernel(fd), channel })
     }
 
     /// Waits for a phone to connect.
     pub fn accept(&self) -> io::Result<(OwnedFd, Address)> {
         use std::os::fd::AsRawFd;
+        let fd = match &self.inner {
+            Inner::Kernel(fd) => fd,
+            Inner::Bluez5(rx) => {
+                let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+                return rx.recv().map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the Bluetooth listener was closed"));
+            }
+        };
         // SAFETY: an all-zero sockaddr_rc is valid, it is plain integers.
         let mut addr: SockaddrRc = unsafe { zeroed() };
         let mut len = size_of::<SockaddrRc>() as libc::socklen_t;
         // SAFETY: addr and len describe a buffer the kernel may fill.
         let raw = unsafe {
-            libc::accept4(self.fd.as_raw_fd(), (&mut addr as *mut SockaddrRc).cast(), &mut len, libc::SOCK_CLOEXEC)
+            libc::accept4(fd.as_raw_fd(), (&mut addr as *mut SockaddrRc).cast(), &mut len, libc::SOCK_CLOEXEC)
         };
         if raw < 0 {
             return last_error();

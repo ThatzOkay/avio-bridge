@@ -4,6 +4,8 @@
 //! that BlueZ 4 stack up itself.
 
 pub mod agent;
+pub mod backend;
+pub mod bluez5;
 pub mod hci;
 pub mod rfcomm;
 pub mod sdp;
