@@ -3,7 +3,10 @@ name = "avio-bridge-carplay"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "CarPlay side of the avio-link bridge (not implemented yet)"
+description = "CarPlay side of the avio-link bridge: the MFi chip, iAP2 to follow"
 
 [dependencies]
 avio-bridge-core = { path = "../avio-bridge-core" }
+avio-link-proto = { path = "../avio-link-proto" }
+heapless = "0.9.4"
+libc = "0.2"

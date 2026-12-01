@@ -51,7 +51,9 @@ async fn main() {
         std::process::exit(1);
     });
 
-    tokio::spawn(tcp_server.run(|message| avio_link_proto::run_command(&message)));
+    tokio::spawn(tcp_server.run(|message| {
+        avio_bridge_carplay::handle_mfi(&message).or_else(|| avio_link_proto::run_command(&message))
+    }));
 
     //Every request is inside the webserver
     tokio::spawn(web_server.run());
