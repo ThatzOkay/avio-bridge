@@ -4,7 +4,7 @@
 //!
 //! The Bluetooth side is one RFCOMM connection (the phone's own, to the service this dongle announces)
 //! speaking length-prefixed protobuf messages. The messages and numbers follow the open
-//! `WirelessAndroidAutoDongle` (BSD-3-Clause, Nisarg Jhaveri): the dongle sends `WifiStartRequest`, the
+//! `WirelessAndroidAutoDongle` (MIT, Nisarg Jhaveri): the dongle sends `WifiStartRequest`, the
 //! phone asks `WifiInfoRequest`, the dongle answers `WifiInfoResponse`, then the phone joins the Wi-Fi.
 
 use std::{
