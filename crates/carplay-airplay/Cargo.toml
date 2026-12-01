@@ -1,6 +1,6 @@
 [package]
 name = "carplay-airplay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Receiver side of CarPlay's AirPlay control channel: pairing, the encrypted channel and the MFi auth-setup"
