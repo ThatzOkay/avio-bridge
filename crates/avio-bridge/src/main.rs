@@ -37,6 +37,8 @@ async fn main() {
     // Keeps the paired phones across reboots: hcid holds its keys in RAM.
     std::thread::spawn(avio_bridge_bt::store::run);
     cable::watch();
+    // dbus-daemon, hcid, device class and pairing keys: the stack no longer needs bluetoothDaemon.
+    avio_bridge_bt::stack::spawn(Default::default());
 
     // Shared key of this dongle, written by the first `Pair` from Avio (see avio-link-proto's auth).
     let key_file = std::env::var("AVIO_KEY_FILE").unwrap_or_else(|_| "/etc/avio-link/key".into());

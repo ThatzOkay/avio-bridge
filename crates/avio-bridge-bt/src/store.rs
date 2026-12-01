@@ -79,6 +79,21 @@ pub fn save(live: &Path, flash: &Path) -> io::Result<usize> {
     Ok(written)
 }
 
+/// Drops the link key of `device` (`AA:BB:CC:DD:EE:FF`) from `hcid`'s files in RAM and from the flash copy, so a
+/// phone that forgot the dongle can pair again; its name stays. True when a key was dropped.
+pub fn forget(live: &Path, flash: &Path, adapter: &str, device: &str) -> io::Result<bool> {
+    let mut dropped = false;
+    for path in [live.join(adapter).join("linkkeys"), flash.join(adapter).join("linkkeys")] {
+        let all = lines(&path);
+        let kept: Vec<String> = all.iter().filter(|l| !address(l).eq_ignore_ascii_case(device)).cloned().collect();
+        if kept.len() != all.len() {
+            write_atomically(&path, &if kept.is_empty() { String::new() } else { kept.join("\n") + "\n" })?;
+            dropped = true;
+        }
+    }
+    Ok(dropped)
+}
+
 /// Restores once, then keeps the flash copy up to date for as long as the process lives.
 pub fn run() {
     let (live, flash) = (Path::new(LIVE_DIR), Path::new(FLASH_DIR));
@@ -129,6 +144,22 @@ mod tests {
         let rebooted = scratch("rebooted");
         restore(&rebooted, &flash).unwrap();
         assert_eq!(lines(&rebooted.join("38:BA:B0:15:62:F1/linkkeys")), strings(&["FC:5B:8C:21:AF:AE 5808C0F3 5 -1"]));
+    }
+
+    #[test]
+    fn a_forgotten_device_leaves_ram_and_flash_but_keeps_the_others() {
+        let (live, flash) = (scratch("live3"), scratch("flash3"));
+        for dir in [&live, &flash] {
+            fs::create_dir_all(dir.join("A")).unwrap();
+            fs::write(dir.join("A/linkkeys"), "70:81:EB:2B:1E:89 aa 4 -1\nFC:5B:8C:21:AF:AE bb 5 -1\n").unwrap();
+        }
+        assert!(forget(&live, &flash, "A", "fc:5b:8c:21:af:ae").unwrap());
+        assert_eq!(lines(&live.join("A/linkkeys")), strings(&["70:81:EB:2B:1E:89 aa 4 -1"]));
+        assert_eq!(lines(&flash.join("A/linkkeys")), strings(&["70:81:EB:2B:1E:89 aa 4 -1"]));
+        assert!(!forget(&live, &flash, "A", "FC:5B:8C:21:AF:AE").unwrap());
+        // the next restore does not bring it back
+        restore(&live, &flash).unwrap();
+        assert_eq!(lines(&live.join("A/linkkeys")).len(), 1);
     }
 
     #[test]
