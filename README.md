@@ -33,7 +33,10 @@ equivalent rule itself); install steps are in the file.
 
 ## Credits
 
-Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI, GPL-3.0-or-later): the MFi coprocessor register map and timings in `avio-bridge-carplay`. LIVI's NOTICE asks that this attribution stays in the documentation and in an About screen of anything that uses its code.
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI, GPL-3.0-or-later): the MFi coprocessor
+register map and timings in `avio-bridge-carplay` and the AirPlay receiver in `carplay-airplay` (pairing, the
+encrypted control and event channels, the screen, audio and touch layouts). LIVI's NOTICE asks that this attribution stays in the
+documentation and in an About screen of anything that uses its code; the exact terms are in `NOTICE`.
 
 ## License
 

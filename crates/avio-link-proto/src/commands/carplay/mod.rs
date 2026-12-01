@@ -20,6 +20,10 @@ pub enum CarplayCommand {
     /// A frame of a tunnelled connection, in both directions; never answered. See [`Stream`].
     /// Only accepted on an authenticated connection (see [`crate::auth`]).
     Stream = 0x04,
+    /// Avio to dongle: the phone's UDP timing port (2 bytes, LE) from the session SETUP. The dongle
+    /// drives the clock sync against it and answers the phone's timing requests on its own timing
+    /// port; never answered. Only accepted on an authenticated connection with a session open.
+    Timing = 0x05,
 }
 
 impl TryFrom<u8> for CarplayCommand {
@@ -31,6 +35,7 @@ impl TryFrom<u8> for CarplayCommand {
             0x02 => Ok(Self::Open),
             0x03 => Ok(Self::Close),
             0x04 => Ok(Self::Stream),
+            0x05 => Ok(Self::Timing),
             _ => Err(()),
         }
     }

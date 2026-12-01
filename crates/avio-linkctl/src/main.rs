@@ -25,8 +25,13 @@ use std::{
 };
 
 use carplay_airplay::{
+    audio::{Codec as AudioCodec, RtpOpener, format_of},
     auth_setup::MfiSigner,
+    events::{Contact, EventChannel},
+    info::Info,
+    screen::{AnnexB, Codec, ScreenSink, ScreenStream},
     session::Receiver,
+    setup::{self, Ports},
     store::{Identity, Pairings},
 };
 use avio_link_proto::{
@@ -212,6 +217,128 @@ impl MfiSigner for Chip<'_> {
     }
 }
 
+/// The dongle's TCP port for the phone's event channel; the others are UDP and not tunnelled yet.
+const EVENT_PORT: u16 = 7001;
+const SCREEN_PORT: u16 = 7010;
+const AIRPLAY_PORTS: Ports = Ports { event: EVENT_PORT, timing: 7002, keep_alive: 7003, screen: SCREEN_PORT };
+
+/// Shows the screen stream in a GStreamer window: Annex B H.264 piped into `gst-launch-1.0`.
+struct GstWindow {
+    child: std::process::Child,
+    annexb: Option<AnnexB>,
+    frames: u64,
+}
+
+impl GstWindow {
+    fn start() -> std::io::Result<Self> {
+        let child = std::process::Command::new("gst-launch-1.0")
+            .args(["-q", "fdsrc", "fd=0", "!", "h264parse", "!", "avdec_h264", "!", "videoconvert", "!", "autovideosink", "sync=false"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        Ok(Self { child, annexb: None, frames: 0 })
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = stdin.write_all(bytes);
+        }
+    }
+}
+
+impl ScreenSink for GstWindow {
+    fn on_config(&mut self, codec: Codec, record: &[u8]) {
+        println!("screen: {codec:?} configuration, {} bytes", record.len());
+        if let Some((annexb, params)) = AnnexB::from_avcc(record).filter(|_| codec == Codec::H264) {
+            self.annexb = Some(annexb);
+            self.write(&params);
+        }
+    }
+
+    fn on_frame(&mut self, access_unit: &[u8]) {
+        self.frames += 1;
+        if self.frames % 120 == 1 {
+            println!("screen: frame {} ({} bytes)", self.frames, access_unit.len());
+        }
+        if let Some(frame) = self.annexb.as_ref().and_then(|a| a.frame(access_unit)) {
+            self.write(&frame);
+        }
+    }
+}
+
+impl Drop for GstWindow {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Plays one audio stream in GStreamer: the unsealed RTP, framed as RFC 4571 for `rtpstreamdepay`.
+struct AudioPlayer {
+    child: std::process::Child,
+    opener: RtpOpener,
+    packets: u64,
+}
+
+impl AudioPlayer {
+    fn start(stream: &carplay_airplay::session::AudioStream) -> Result<Self, String> {
+        let format = format_of(stream.format).ok_or_else(|| format!("audio format 0x{:x} is not known", stream.format))?;
+        let (depay, decode, clock) = match format.codec {
+            AudioCodec::Pcm => ("encoding-name=L16", "rtpL16depay", format.rate),
+            AudioCodec::Opus => ("encoding-name=OPUS", "rtpopusdepay ! opusdec", 48000),
+            AudioCodec::AacLc => return Err("AAC-LC audio is not played yet".into()),
+        };
+        let pipeline = format!(
+            "fdsrc fd=0 ! application/x-rtp-stream,media=audio,clock-rate={clock},{depay},channels={},payload={} ! rtpstreamdepay ! {decode} ! audioconvert ! audioresample ! autoaudiosink sync=false",
+            format.channels, stream.kind
+        );
+        println!("audio: {:?} {} Hz, {} ch ({}), gst: {pipeline}", format.codec, format.rate, format.channels, stream.audio_type);
+        let args: Vec<&str> = std::iter::once("-q").chain(pipeline.split_whitespace()).collect();
+        let child = std::process::Command::new("gst-launch-1.0")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("gst-launch-1.0: {e}"))?;
+        Ok(Self { child, opener: RtpOpener::new(stream.key), packets: 0 })
+    }
+
+    fn push(&mut self, packet: &[u8]) {
+        let Some(rtp) = self.opener.open(packet) else {
+            eprintln!("[audio] packet failed authentication");
+            return;
+        };
+        self.packets += 1;
+        if self.packets % 500 == 1 {
+            println!("audio: packet {} ({} bytes)", self.packets, rtp.len());
+        }
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = stdin.write_all(&(rtp.len() as u16).to_be_bytes());
+            let _ = stdin.write_all(&rtp);
+        }
+    }
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// What this accessory declares to the phone: a stand-in for the head unit's own description.
+fn accessory_info() -> Info {
+    Info {
+        source_version: "950.7.1".into(),
+        device_id: "AC:83:F3:15:62:F1".into(),
+        bluetooth_mac: "38:BA:B0:15:62:F1".into(),
+        name: "Avio".into(),
+        model: "Avio Link".into(),
+        manufacturer: "Avio".into(),
+        width_pixels: 800,
+        height_pixels: 480,
+        fps: 60,
+        width_physical_mm: 200,
+        audio: true,
+    }
+}
+
 /// What Avio does for wireless CarPlay: open a session and be the AirPlay receiver for the
 /// phone's connections, signing with the dongle's MFi chip.
 fn carplay(mut dongle: Connection) {
@@ -221,17 +348,104 @@ fn carplay(mut dongle: Connection) {
     let identity = Arc::new(Identity::generate());
     let pairings = Arc::new(Pairings::new());
     let mut receivers: HashMap<u16, Receiver> = HashMap::new();
+    let mut ports: HashMap<u16, u16> = HashMap::new();
+    let mut timed: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut screens: HashMap<u16, ScreenStream<GstWindow>> = HashMap::new();
+    let mut audio: HashMap<u16, AudioPlayer> = HashMap::new();
+    let mut events: HashMap<u16, (EventChannel, std::time::Instant)> = HashMap::new();
+    // `AVIO_TAP=x,y` (fractions of the screen) taps once, a few seconds after the event channel is up.
+    let mut tap: Option<(f64, f64)> = std::env::var("AVIO_TAP").ok().and_then(|t| {
+        let (x, y) = t.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
     loop {
+        if let Some((fx, fy)) = tap
+            && let Some((id, (channel, since))) = events.iter_mut().next().map(|(id, e)| (*id, e))
+            && since.elapsed() > Duration::from_secs(8)
+        {
+            tap = None;
+            let info = accessory_info();
+            let at = |down| [Contact { x: (fx * f64::from(info.width_pixels)) as u16, y: (fy * f64::from(info.height_pixels)) as u16, down }];
+            for (down, wait) in [(true, 120), (false, 0)] {
+                println!("touch: {} at {fx},{fy}", if down { "down" } else { "up" });
+                for chunk in channel.touch(&at(down)).chunks(MAX_STREAM_DATA) {
+                    dongle.send_stream(id, StreamKind::Data, chunk).unwrap_or_else(|e| fail("send", e));
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+        }
         let frame = dongle.recv_stream().unwrap_or_else(|e| fail("stream", e));
         let id = frame.id;
         match frame.kind {
             StreamKind::Open => {
-                println!("stream {id}: the phone connected");
-                receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings)));
+                let port = <[u8; 2]>::try_from(&frame.bytes[..]).map_or(0, u16::from_le_bytes);
+                println!("stream {id}: the phone connected to port {port}");
+                ports.insert(id, port);
+                if port == SCREEN_PORT {
+                    let key = receivers.values().find_map(Receiver::screen_key);
+                    match (key, GstWindow::start()) {
+                        (Some(key), Ok(window)) => {
+                            screens.insert(id, ScreenStream::new(key, window));
+                        }
+                        (None, _) => println!("stream {id}: the screen port without a screen SETUP"),
+                        (_, Err(e)) => println!("stream {id}: gst-launch-1.0: {e}"),
+                    }
+                } else if (setup::AUDIO_DATA_BASE..setup::AUDIO_DATA_BASE + 3).contains(&port) {
+                    match receivers.values().flat_map(|r| r.audio_streams()).find(|a| a.data_port == port).map(AudioPlayer::start) {
+                        Some(Ok(player)) => {
+                            audio.insert(id, player);
+                        }
+                        Some(Err(e)) => println!("stream {id}: {e}"),
+                        None => println!("stream {id}: audio port {port} without an audio SETUP"),
+                    }
+                } else if port == EVENT_PORT {
+                    match receivers.values().find_map(Receiver::shared_secret) {
+                        Some(shared) => {
+                            events.insert(id, (EventChannel::new(&shared), std::time::Instant::now()));
+                        }
+                        None => println!("stream {id}: the event port before pair-verify"),
+                    }
+                } else {
+                    receivers.insert(id, Receiver::new(Arc::clone(&identity), Arc::clone(&pairings), AIRPLAY_PORTS).with_info(accessory_info()));
+                }
             }
             StreamKind::Close => {
                 println!("stream {id}: closed");
                 receivers.remove(&id);
+                screens.remove(&id);
+                events.remove(&id);
+                audio.remove(&id);
+                ports.remove(&id);
+            }
+            StreamKind::Data if screens.contains_key(&id) => {
+                if let Some(screen) = screens.get_mut(&id)
+                    && let Err(e) = screen.push(&frame.bytes)
+                {
+                    println!("stream {id}: implausible screen message {e:?}");
+                    screens.remove(&id);
+                }
+            }
+            StreamKind::Data if audio.contains_key(&id) => {
+                if let Some(player) = audio.get_mut(&id) {
+                    player.push(&frame.bytes);
+                }
+            }
+            StreamKind::Data if events.contains_key(&id) => {
+                let Some((channel, _)) = events.get_mut(&id) else { continue };
+                match channel.feed(&frame.bytes) {
+                    Ok((out, requests)) => {
+                        for chunk in out.chunks(MAX_STREAM_DATA) {
+                            dongle.send_stream(id, StreamKind::Data, chunk).unwrap_or_else(|e| fail("send", e));
+                        }
+                        for request in requests {
+                            println!("stream {id}: event {} {}", request.method, request.path);
+                        }
+                    }
+                    Err(e) => {
+                        println!("stream {id}: event channel {e:?}");
+                        events.remove(&id);
+                    }
+                }
             }
             StreamKind::Data => {
                 let Some(receiver) = receivers.get_mut(&id) else { continue };
@@ -242,7 +456,12 @@ fn carplay(mut dongle: Connection) {
                         }
                         for request in out.requests {
                             let text = String::from_utf8_lossy(&request.body[..request.body.len().min(200)]).into_owned();
-                            println!("stream {id}: {} {} {:?} body {} bytes {text:?}", request.method, request.path, request.headers, request.body.len());
+                            let plist = carplay_airplay::setup::decode(&request.body).map_or_else(|_| format!("{text:?}"), |d| format!("{d:?}"));
+                            println!("stream {id}: {} {} {:?} body {} bytes {plist}", request.method, request.path, request.headers, request.body.len());
+                        }
+                        if let Some(peer) = receiver.peer().filter(|p| p.timing_port > 0 && timed.insert(id)) {
+                            println!("stream {id}: phone timing port {}", peer.timing_port);
+                            dongle.start_timing(peer.timing_port).unwrap_or_else(|e| fail("timing", e));
                         }
                         if receiver.encrypted() {
                             println!("stream {id}: encrypted channel up");

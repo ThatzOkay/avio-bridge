@@ -15,10 +15,11 @@ use iap2_csm::{
     CSM_START, CsmMessage,
     messages::{
         authentication::{AuthenticationCertificate, AuthenticationResponse, RequestAuthenticationChallengeResponse},
-        car_play::{CarPlayStartSession, CarPlayStartSessionWirelessAttributes},
+        car_play::{CarPlayStartSession, CarPlayStartSessionWiredAttributes, CarPlayStartSessionWirelessAttributes},
+        power::PowerSourceUpdate,
         identification::{
             BluetoothTransportComponent, ExternalAccessoryProtocol, IdentificationInformation, MatchAction,
-            PowerProvidingCapability, WirelessCarPlayTransportComponent,
+            PowerProvidingCapability, USBHostTransportComponent, WirelessCarPlayTransportComponent,
         },
         wifi::{AccessoryWiFiConfigurationInformation, AccessoryWiFiSecurityType},
     },
@@ -42,9 +43,6 @@ pub struct Wifi {
 
 /// How the phone reaches the CarPlay (AirPlay) side. Everything that differs between the
 /// transports lives behind this: the iAP2 session itself is the same byte stream either way.
-/// Wired CarPlay adds a variant (USB host component in the identification, `wired_attributes`
-/// in the start message, the usbmux/lockdown stream as the descriptor) and the compiler lists
-/// the three places to fill in.
 #[derive(Clone, Debug)]
 pub enum Transport {
     /// Bluetooth RFCOMM for iAP2, then the phone joins the dongle's Wi-Fi.
@@ -54,12 +52,20 @@ pub enum Transport {
         /// Link-local IPv6 address of the Wi-Fi interface the phone is sent to.
         ip: String,
     },
+    /// The phone is a USB device (configuration with USBMUX and CDC-NCM); iAP2 runs over the
+    /// TLS-wrapped `com.apple.carkit.service` stream and the phone connects over the NCM link.
+    Wired {
+        /// CDC-NCM data interface number in the phone's active configuration.
+        ncm_interface: u8,
+        /// Link-local IPv6 address of the dongle's side of the NCM link (`usb0`).
+        ip: String,
+    },
 }
 
 impl Transport {
     fn ip(&self) -> &str {
         match self {
-            Self::Wireless { ip, .. } => ip,
+            Self::Wireless { ip, .. } | Self::Wired { ip, .. } => ip,
         }
     }
 }
@@ -87,12 +93,22 @@ const RECEIVED: &[u16] = &[
 const SENT_MIN: &[u16] = &[0x5703, 0x4301, 0xAE00, 0xAE02];
 const RECEIVED_MIN: &[u16] = &[0x5702, 0x4300, 0x4E0D, 0x4E0E, 0xAE01];
 
+/// `PowerSourceUpdate`: the accessory tells the phone what current it can give.
+const POWER_SOURCE_UPDATE: u16 = 0xAE03;
+/// Current the dongle offers a wired phone, in mA. The USB-A port is an external 5 V supply, not a limit of its own.
+const WIRED_AVAILABLE_MA: u16 = 1000;
+
 fn ids(messages: &[u16]) -> Vec<u8> {
     messages.iter().flat_map(|m| m.to_be_bytes()).collect()
 }
 
 fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
     let (sent, received) = if minimal { (SENT_MIN, RECEIVED_MIN) } else { (SENT, RECEIVED) };
+    let wired = matches!(acc.transport, Transport::Wired { .. });
+    let mut sent = sent.to_vec();
+    if wired {
+        sent.push(POWER_SOURCE_UPDATE);
+    }
     IdentificationInformation {
         name: acc.name.clone(),
         model_identifier: "Avio Link".into(),
@@ -100,9 +116,10 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
         serial_number: "0000001".into(),
         firmware_version: env!("CARGO_PKG_VERSION").into(),
         hardware_version: "1.0".into(),
-        messages_sent_by_accessory: ids(sent),
+        messages_sent_by_accessory: ids(&sent),
         messages_received_from_accessory: ids(received),
-        power_providing_capability: PowerProvidingCapability::None,
+        // A wired phone charges from the dongle; without this it is told no power is provided.
+        power_providing_capability: if wired { PowerProvidingCapability::Advanced } else { PowerProvidingCapability::None },
         maximum_current_drawn_from_device: 20,
         supported_external_accessory_protocol: vec![ExternalAccessoryProtocol {
             id: 1,
@@ -116,7 +133,18 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
         supported_language: vec!["en".into()],
         serial_transport_component: vec![],
         usb_device_transport_component: vec![],
-        usb_host_transport_component: vec![],
+        usb_host_transport_component: match &acc.transport {
+            Transport::Wired { ncm_interface, .. } => vec![USBHostTransportComponent {
+                id: 0,
+                name: "USBHostTransport".into(),
+                // The phone rejects the component without this marker (verified on iOS 15.8.4).
+                supports_iap2_connection: true,
+                car_play_interface_number: Some(*ncm_interface),
+                supports_car_play: true,
+                theme_asset_identifier: None,
+            }],
+            Transport::Wireless { .. } => vec![],
+        },
         bluetooth_transport_component: match &acc.transport {
             Transport::Wireless { bt_mac, .. } => vec![BluetoothTransportComponent {
                 id: 0,
@@ -124,6 +152,7 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
                 supports_iap2_connection: true,
                 bluetooth_transport_mac: bt_mac.to_vec(),
             }],
+            Transport::Wired { .. } => vec![],
         },
         vehicle_information_component: None,
         vehicle_status_component: None,
@@ -136,6 +165,7 @@ fn identification(acc: &Accessory, minimal: bool) -> IdentificationInformation {
                 supports_car_play: true,
                 theme_asset_identifier: None,
             }),
+            Transport::Wired { .. } => None,
         },
         route_guidance_display_component: vec![],
     }
@@ -153,6 +183,7 @@ fn start_session(acc: &Accessory, mutual: bool) -> CarPlayStartSession {
                 security_type: None,
             }),
         ),
+        Transport::Wired { ip, .. } => (Some(CarPlayStartSessionWiredAttributes { ip_address: vec![ip.clone()] }), None),
     };
     CarPlayStartSession {
         wired_attributes,
@@ -343,7 +374,19 @@ fn handle(
             log(&format!("signed a {} byte challenge in {:?}", request.challenge.len(), started.elapsed()));
             out.push(AuthenticationResponse { response }.encode());
         }
-        0xAA05 => log("authentication succeeded"),
+        0xAA05 => {
+            log("authentication succeeded");
+            if matches!(acc.transport, Transport::Wired { .. }) {
+                log(&format!("offering the phone {WIRED_AVAILABLE_MA} mA"));
+                out.push(
+                    PowerSourceUpdate {
+                        available_current_for_device: Some(WIRED_AVAILABLE_MA),
+                        device_battery_should_charge_if_power_is_present: Some(true),
+                    }
+                    .encode(),
+                );
+            }
+        }
         0xAA04 => return Err("the phone reports authentication failed".into()),
         0x5702 => match &acc.transport {
             Transport::Wireless { wifi, .. } => {
@@ -358,6 +401,7 @@ fn handle(
                     .encode(),
                 );
             }
+            Transport::Wired { .. } => log("ignoring a Wi-Fi configuration request on the wired transport"),
         },
         0x4300 => {
             let mutual = auth.protocol_major() == 3;
@@ -383,6 +427,27 @@ mod tests {
         assert_eq!(message_id(&f.next().unwrap()), 0xA100);
         assert_eq!(message_id(&f.next().unwrap()), 0x1D00);
         assert!(f.next().is_none());
+    }
+
+    #[test]
+    fn wired_identifies_as_usb_host_with_the_ncm_interface() {
+        let acc = Accessory {
+            name: "Avio".into(),
+            transport: Transport::Wired { ncm_interface: 3, ip: "fe80::1".into() },
+            port: 7000,
+            device_id: "02:00:00:00:00:01".into(),
+            public_key: "00".into(),
+            source_version: "950.7.1".into(),
+        };
+        let id = identification(&acc, true);
+        assert_eq!(id.power_providing_capability, PowerProvidingCapability::Advanced);
+        assert!(id.messages_sent_by_accessory.chunks(2).any(|m| m == POWER_SOURCE_UPDATE.to_be_bytes()));
+        assert_eq!(id.usb_host_transport_component.len(), 1);
+        assert_eq!(id.usb_host_transport_component[0].car_play_interface_number, Some(3));
+        assert!(id.bluetooth_transport_component.is_empty() && id.wireless_car_play_transport_component.is_none());
+        let start = start_session(&acc, false);
+        assert_eq!(start.wired_attributes.unwrap().ip_address, vec!["fe80::1".to_string()]);
+        assert!(start.wireless_attributes.is_none());
     }
 
     #[test]
