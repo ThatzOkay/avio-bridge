@@ -15,9 +15,19 @@ impl AudioPlayer {
     pub fn start(stream: &carplay_airplay::session::AudioStream) -> Result<Self, String> {
         let format = format_of(stream.format).ok_or_else(|| format!("audio format 0x{:x} is not known", stream.format))?;
         let (depay, decode, clock) = match format.codec {
-            AudioCodec::Pcm => ("encoding-name=L16", "rtpL16depay", format.rate),
-            AudioCodec::Opus => ("encoding-name=OPUS", "rtpopusdepay ! opusdec", 48000),
-            AudioCodec::AacLc => return Err("AAC-LC audio is not played yet".into()),
+            AudioCodec::Pcm => ("encoding-name=L16".to_string(), "rtpL16depay", format.rate),
+            AudioCodec::Opus => ("encoding-name=OPUS".to_string(), "rtpopusdepay ! opusdec", 48000),
+            AudioCodec::AacLc => {
+                // Untested guess: RFC 3640 `AAC-hbr`, with the AudioSpecificConfig (object type 2,
+                // sampling-frequency index, channels) built from the format the phone chose.
+                let index = if format.rate == 48000 { 3 } else { 4 };
+                let config = (2u16 << 11) | (index << 7) | (u16::from(format.channels) << 3);
+                (
+                    format!("encoding-name=MPEG4-GENERIC,mode=AAC-hbr,sizelength=13,indexlength=3,indexdeltalength=3,config={config:04x}"),
+                    "rtpmp4gdepay ! avdec_aac",
+                    format.rate,
+                )
+            }
         };
         let pipeline = format!(
             "fdsrc fd=0 ! application/x-rtp-stream,media=audio,clock-rate={clock},{depay},channels={},payload={} ! rtpstreamdepay ! {decode} ! audioconvert ! audioresample ! autoaudiosink sync=false",
@@ -39,6 +49,9 @@ impl AudioPlayer {
             return;
         };
         self.packets += 1;
+        if self.packets == 1 {
+            println!("audio: first packet head {:02x?}", &rtp[..rtp.len().min(24)]);
+        }
         if self.packets % 500 == 1 {
             println!("audio: packet {} ({} bytes)", self.packets, rtp.len());
         }
