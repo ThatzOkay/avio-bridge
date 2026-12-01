@@ -32,6 +32,10 @@ async fn main() {
         std::process::exit(1);
     });
     std::thread::spawn(|| avio_bridge_android::run());
+    // Answers the phones' pairing requests for hcid, which the closed stock daemon used to do.
+    std::thread::spawn(avio_bridge_bt::agent::run);
+    // Keeps the paired phones across reboots: hcid holds its keys in RAM.
+    std::thread::spawn(avio_bridge_bt::store::run);
     cable::watch();
 
     // Shared key of this dongle, written by the first `Pair` from Avio (see avio-link-proto's auth).

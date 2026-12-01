@@ -2,5 +2,7 @@
 //! announced with an SDP record in the dongle's BlueZ 4 (`hcid`) and their RFCOMM channel is
 //! listened on here, so the phone's connection arrives in the bridge process.
 
+pub mod agent;
 pub mod rfcomm;
 pub mod sdp;
+pub mod store;
