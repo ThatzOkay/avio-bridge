@@ -187,32 +187,36 @@ static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
 /// The phone's TCP connection, waiting for the relay to take it.
 static PHONE: Mutex<Option<TcpStream>> = Mutex::new(None);
 
-/// Announces the Android Auto service over Bluetooth while a session is wanted, and stops when it is not.
-pub fn set_wanted(wanted: bool) {
-    WANTED.store(wanted, Ordering::Release);
-    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
-    if !wanted {
-        records.clear();
-        PHONE.lock().unwrap_or_else(|e| e.into_inner()).take();
-        return;
-    }
+/// Starts listening and announces the Android Auto and Hands-Free services over Bluetooth. A phone learns
+/// a device's services when it pairs, so they are announced from the start and not only during a session.
+pub fn start() {
     START.call_once(|| {
         thread::spawn(accept_bluetooth);
         thread::spawn(accept_tcp);
         thread::spawn(accept_hands_free);
     });
-    if records.is_empty() {
-        let Some(uuid) = sdp::parse_uuid(AA_UUID) else { return };
-        let registered = [
-            sdp::register(&sdp::Record { uuid, channel: CHANNEL, name: NAME }),
-            sdp::register_hands_free(HANDS_FREE_CHANNEL, "Hands-Free"),
-        ];
-        for result in registered {
-            match result {
-                Ok(registration) => records.push(registration),
-                Err(e) => log(&format!("SDP record: {e}")),
-            }
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !records.is_empty() {
+        return;
+    }
+    let Some(uuid) = sdp::parse_uuid(AA_UUID) else { return };
+    let registered = [
+        sdp::register(&sdp::Record { uuid, channel: CHANNEL, name: NAME }),
+        sdp::register_hands_free(HANDS_FREE_CHANNEL, "Hands-Free"),
+    ];
+    for result in registered {
+        match result {
+            Ok(registration) => records.push(registration),
+            Err(e) => log(&format!("SDP record: {e}")),
         }
+    }
+}
+
+/// Whether a session is wanted: phones are only accepted while it is.
+pub fn set_wanted(wanted: bool) {
+    WANTED.store(wanted, Ordering::Release);
+    if !wanted {
+        PHONE.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

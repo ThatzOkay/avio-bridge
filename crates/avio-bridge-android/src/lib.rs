@@ -350,6 +350,8 @@ pub fn run() -> ! {
             pending.clear();
             live = false;
         }
+        // Idempotent: announces the wireless services as soon as the Bluetooth daemon is there to take them.
+        wireless::start();
         wireless::set_wanted(session_wanted());
         if !session_wanted() {
             // Idle: leave the phone alone.
