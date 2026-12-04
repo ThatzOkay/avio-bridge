@@ -24,6 +24,62 @@ pub enum AndroidCommand {
     /// [`OPEN_TIMEOUT`], so the client needs a longer read timeout for it. `Data` frames are
     /// dropped until it has been answered.
     Open = 0x04,
+    /// Pairs the dongle's Bluetooth with the phone of the session (the phone asked the head unit
+    /// to, see [`BluetoothPair`]). Payload: a [`BluetoothPair`]; answers one [`PairStatus`] byte
+    /// and one byte `already_paired`. Takes up to [`PAIR_TIMEOUT`], so the client needs a longer
+    /// read timeout. Its own connection: the one carrying `Data` cannot send commands.
+    BluetoothPair = 0x05,
+}
+
+/// How long the dongle tries to pair before it answers [`PairStatus::Failed`].
+pub const PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// What the phone asked for in `BluetoothPairingRequest`: its Bluetooth address and the pairing
+/// method (the Android Auto enum value, passed on unchanged).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothPair {
+    /// `AA:BB:CC:DD:EE:FF`.
+    pub address: String,
+    pub method: i32,
+}
+
+impl BluetoothPair {
+    /// Four bytes of method (little-endian), then the address as text.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.method.to_le_bytes().to_vec();
+        out.extend_from_slice(self.address.as_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (method, address) = bytes.split_at_checked(4)?;
+        let address = std::str::from_utf8(address).ok()?.trim().to_ascii_uppercase();
+        let valid = address.len() == 17
+            && address.split(':').count() == 6
+            && address.split(':').all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+        let method = i32::from_le_bytes(method.try_into().ok()?);
+        valid.then_some(Self { address, method })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairStatus {
+    /// Paired now, or already.
+    Ok = 0,
+    /// The dongle has no usable Bluetooth stack (BlueZ 4, or `bluetoothd` is down).
+    Unavailable = 1,
+    /// The phone did not pair in time or refused.
+    Failed = 2,
+}
+
+impl PairStatus {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::Unavailable,
+            _ => Self::Failed,
+        }
+    }
 }
 
 /// How long [`AndroidCommand::Open`] waits for the phone side to be armed.
@@ -41,6 +97,7 @@ impl TryFrom<u8> for AndroidCommand {
             0x02 => Ok(Self::ResetSession),
             0x03 => Ok(Self::Data),
             0x04 => Ok(Self::Open),
+            0x05 => Ok(Self::BluetoothPair),
             _ => Err(()),
         }
     }
@@ -98,7 +155,7 @@ pub fn run_command(cmd: AndroidCommand) -> Option<Vec<u8>> {
             Some(Vec::new())
         }
         // Carried by the transport, which owns the connection (see `avio-link-tcp`).
-        AndroidCommand::Data | AndroidCommand::Open => None,
+        AndroidCommand::Data | AndroidCommand::Open | AndroidCommand::BluetoothPair => None,
     }
 }
 
@@ -126,4 +183,25 @@ pub fn set_session_wanted(wanted: bool) {
 
 pub fn session_wanted() -> bool {
     SESSION_WANTED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[test]
+    fn pair_request_round_trips() {
+        let req = BluetoothPair { address: "AA:BB:CC:00:11:22".into(), method: 2 };
+        assert_eq!(BluetoothPair::decode(&req.encode()), Some(req));
+    }
+
+    #[test]
+    fn pair_request_rejects_bad_addresses() {
+        for bad in ["", "AA:BB", "AA:BB:CC:00:11:2G", "AA:BB:CC:00:11:22;rm"] {
+            let mut bytes = 1i32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(bad.as_bytes());
+            assert_eq!(BluetoothPair::decode(&bytes), None, "{bad}");
+        }
+        assert_eq!(BluetoothPair::decode(&[1, 0]), None);
+    }
 }

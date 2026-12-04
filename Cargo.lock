@@ -216,6 +216,7 @@ dependencies = [
  "avio-link-proto",
  "avio-link-tcp",
  "avio-link-web",
+ "heapless",
  "tokio",
 ]
 

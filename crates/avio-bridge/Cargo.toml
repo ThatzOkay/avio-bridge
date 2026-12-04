@@ -11,6 +11,7 @@ avio-bridge-carplay = { path = "../avio-bridge-carplay" }
 avio-bridge-core = { path = "../avio-bridge-core" }
 avio-link-tcp = { path = "../avio-link-tcp" }
 avio-link-proto = { path = "../avio-link-proto" }
+heapless = "0.9.4"
 avio-link-web = { path = "../avio-link-web" }
 tokio = { version = "1", features = [
     "rt",
