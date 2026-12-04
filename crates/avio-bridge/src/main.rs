@@ -75,7 +75,23 @@ async fn main() {
 fn bluetooth_pair(message: &avio_link_proto::Message) -> Option<avio_link_proto::Message> {
     use avio_link_proto::commands::android::{self, AndroidCommand, BluetoothPair, PairStatus};
 
-    if message.cmd_type != android::COMMAND_TYPE || message.cmd != AndroidCommand::BluetoothPair as u8 {
+    if message.cmd_type != android::COMMAND_TYPE {
+        return None;
+    }
+    if message.cmd == AndroidCommand::BluetoothAddress as u8 {
+        let address = match avio_bridge_bt::backend::current() {
+            avio_bridge_bt::backend::Backend::Bluez5 => avio_bridge_bt::bluez5::adapter_address().unwrap_or_default(),
+            avio_bridge_bt::backend::Backend::Bluez4 => String::new(),
+        };
+        return Some(avio_link_proto::Message {
+            proto_version: message.proto_version,
+            cmd_type: message.cmd_type,
+            cmd: message.cmd,
+            sec: message.sec,
+            payload: heapless::Vec::from_slice(address.as_bytes()).ok()?,
+        });
+    }
+    if message.cmd != AndroidCommand::BluetoothPair as u8 {
         return None;
     }
     let request = BluetoothPair::decode(&message.payload)?;

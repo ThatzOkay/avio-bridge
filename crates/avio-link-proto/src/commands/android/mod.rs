@@ -29,6 +29,10 @@ pub enum AndroidCommand {
     /// and one byte `already_paired`. Takes up to [`PAIR_TIMEOUT`], so the client needs a longer
     /// read timeout. Its own connection: the one carrying `Data` cannot send commands.
     BluetoothPair = 0x05,
+    /// Answers the dongle's Bluetooth adapter address as text (`AA:BB:CC:DD:EE:FF`), or an
+    /// empty payload when it has no usable Bluetooth stack. This is the car address a phone
+    /// should be told about in the service discovery response.
+    BluetoothAddress = 0x06,
 }
 
 /// How long the dongle tries to pair before it answers [`PairStatus::Failed`].
@@ -98,6 +102,7 @@ impl TryFrom<u8> for AndroidCommand {
             0x03 => Ok(Self::Data),
             0x04 => Ok(Self::Open),
             0x05 => Ok(Self::BluetoothPair),
+            0x06 => Ok(Self::BluetoothAddress),
             _ => Err(()),
         }
     }
@@ -155,7 +160,7 @@ pub fn run_command(cmd: AndroidCommand) -> Option<Vec<u8>> {
             Some(Vec::new())
         }
         // Carried by the transport, which owns the connection (see `avio-link-tcp`).
-        AndroidCommand::Data | AndroidCommand::Open | AndroidCommand::BluetoothPair => None,
+        AndroidCommand::Data | AndroidCommand::Open | AndroidCommand::BluetoothPair | AndroidCommand::BluetoothAddress => None,
     }
 }
 

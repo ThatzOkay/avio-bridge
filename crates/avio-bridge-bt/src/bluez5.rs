@@ -117,6 +117,14 @@ pub fn remove_device(address: &str) -> zbus::Result<()> {
     adapter.call::<_, _, ()>("RemoveDevice", &(ObjectPath::try_from(device_path(address))?,))
 }
 
+/// The adapter's own address, `AA:BB:CC:DD:EE:FF`.
+pub fn adapter_address() -> io::Result<String> {
+    let connection = connection().map_err(unavailable)?;
+    let properties = Proxy::new(&connection, BLUEZ, ADAPTER_PATH, "org.freedesktop.DBus.Properties").map_err(unavailable)?;
+    let value: OwnedValue = properties.call("Get", &("org.bluez.Adapter1", "Address")).map_err(unavailable)?;
+    String::try_from(value).map_err(|e| io::Error::other(format!("adapter address: {e}")))
+}
+
 /// How long [`pair`] looks for the phone before it gives up.
 const FIND_TIMEOUT: Duration = Duration::from_secs(12);
 
