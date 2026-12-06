@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/ThatzOkay/avio-bridge/compare/v0.3.0...v0.4.0) - 2026-12-06
+
+### Added
+
+- *(android)* BluetoothAddress command reports the dongle's adapter address
+- *(android)* BluetoothPair command so the head unit can have the dongle pair a phone
+
 ## [0.3.0](https://github.com/ThatzOkay/avio-bridge/compare/v0.2.0...v0.3.0) - 2026-12-01
 
 ### Added
