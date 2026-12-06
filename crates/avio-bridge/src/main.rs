@@ -59,11 +59,58 @@ async fn main() {
     });
 
     tokio::spawn(tcp_server.run(|message| {
-        avio_bridge_carplay::handle_mfi(&message).or_else(|| avio_link_proto::run_command(&message))
+        bluetooth_pair(&message)
+            .or_else(|| avio_bridge_carplay::handle_mfi(&message))
+            .or_else(|| avio_link_proto::run_command(&message))
     }));
 
     //Every request is inside the webserver
     tokio::spawn(web_server.run());
 
     tokio::signal::ctrl_c().await.unwrap();
+}
+
+/// `AndroidCommand::BluetoothPair`: pairs the dongle's Bluetooth with the phone that asked the
+/// head unit to. Answers `[PairStatus, already_paired]`; only BlueZ 5 can do it.
+fn bluetooth_pair(message: &avio_link_proto::Message) -> Option<avio_link_proto::Message> {
+    use avio_link_proto::commands::android::{self, AndroidCommand, BluetoothPair, PairStatus};
+
+    if message.cmd_type != android::COMMAND_TYPE {
+        return None;
+    }
+    if message.cmd == AndroidCommand::BluetoothAddress as u8 {
+        let address = match avio_bridge_bt::backend::current() {
+            avio_bridge_bt::backend::Backend::Bluez5 => avio_bridge_bt::bluez5::adapter_address().unwrap_or_default(),
+            avio_bridge_bt::backend::Backend::Bluez4 => String::new(),
+        };
+        return Some(avio_link_proto::Message {
+            proto_version: message.proto_version,
+            cmd_type: message.cmd_type,
+            cmd: message.cmd,
+            sec: message.sec,
+            payload: heapless::Vec::from_slice(address.as_bytes()).ok()?,
+        });
+    }
+    if message.cmd != AndroidCommand::BluetoothPair as u8 {
+        return None;
+    }
+    let request = BluetoothPair::decode(&message.payload)?;
+    let (status, already) = if avio_bridge_bt::backend::current() != avio_bridge_bt::backend::Backend::Bluez5 {
+        (PairStatus::Unavailable, false)
+    } else {
+        match avio_bridge_bt::bluez5::pair(&request.address) {
+            Ok(already) => (PairStatus::Ok, already),
+            Err(e) => {
+                eprintln!("bluetooth pair {}: {e}", request.address);
+                (PairStatus::Failed, false)
+            }
+        }
+    };
+    Some(avio_link_proto::Message {
+        proto_version: message.proto_version,
+        cmd_type: message.cmd_type,
+        cmd: message.cmd,
+        sec: message.sec,
+        payload: heapless::Vec::from_slice(&[status as u8, already as u8]).ok()?,
+    })
 }

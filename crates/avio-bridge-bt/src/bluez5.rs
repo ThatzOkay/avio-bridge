@@ -117,6 +117,59 @@ pub fn remove_device(address: &str) -> zbus::Result<()> {
     adapter.call::<_, _, ()>("RemoveDevice", &(ObjectPath::try_from(device_path(address))?,))
 }
 
+/// The adapter's own address, `AA:BB:CC:DD:EE:FF`.
+pub fn adapter_address() -> io::Result<String> {
+    let connection = connection().map_err(unavailable)?;
+    let properties = Proxy::new(&connection, BLUEZ, ADAPTER_PATH, "org.freedesktop.DBus.Properties").map_err(unavailable)?;
+    let value: OwnedValue = properties.call("Get", &("org.bluez.Adapter1", "Address")).map_err(unavailable)?;
+    String::try_from(value).map_err(|e| io::Error::other(format!("adapter address: {e}")))
+}
+
+/// How long [`pair`] looks for the phone before it gives up.
+const FIND_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn device_paired(connection: &Connection, path: &str) -> Option<bool> {
+    let device = Proxy::new(connection, BLUEZ, path.to_owned(), "org.freedesktop.DBus.Properties").ok()?;
+    let value: OwnedValue = device.call("Get", &("org.bluez.Device1", "Paired")).ok()?;
+    bool::try_from(value).ok()
+}
+
+/// Pairs the adapter with the phone at `address` and trusts it. Returns whether it was paired
+/// already. A phone `bluetoothd` has not seen yet is searched for first; the agent answers the
+/// pairing prompts. Blocks for up to [`FIND_TIMEOUT`] plus the pairing itself.
+pub fn pair(address: &str) -> io::Result<bool> {
+    let connection = connection().map_err(unavailable)?;
+    let path = device_path(address);
+    if let Some(paired) = device_paired(&connection, &path)
+        && paired
+    {
+        return Ok(true);
+    }
+
+    if device_paired(&connection, &path).is_none() {
+        let adapter = Proxy::new(&connection, BLUEZ, ADAPTER_PATH, "org.bluez.Adapter1").map_err(unavailable)?;
+        let started = adapter.call::<_, _, ()>("StartDiscovery", &()).is_ok();
+        let deadline = std::time::Instant::now() + FIND_TIMEOUT;
+        while device_paired(&connection, &path).is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+        }
+        if started {
+            let _ = adapter.call::<_, _, ()>("StopDiscovery", &());
+        }
+        if device_paired(&connection, &path).is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{address} not found over Bluetooth")));
+        }
+    }
+
+    let device = Proxy::new(&connection, BLUEZ, path.clone(), "org.bluez.Device1").map_err(unavailable)?;
+    device.call::<_, _, ()>("Pair", &()).map_err(|e| io::Error::other(format!("pairing {address}: {e}")))?;
+    let properties = Proxy::new(&connection, BLUEZ, path, "org.freedesktop.DBus.Properties").map_err(unavailable)?;
+    properties
+        .call::<_, _, ()>("Set", &("org.bluez.Device1", "Trusted", Value::from(true)))
+        .map_err(|e| io::Error::other(format!("trusting {address}: {e}")))?;
+    Ok(false)
+}
+
 /// True when something owns `org.bluez` on the system bus.
 pub fn bluetoothd_present() -> bool {
     let Ok(connection) = connection() else { return false };
