@@ -207,7 +207,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "avio-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-bridge-android",
  "avio-bridge-bt",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "avio-bridge-android"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-bridge-bt",
  "avio-bridge-core",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "avio-bridge-bt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "zbus",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "avio-bridge-carplay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-bridge-bt",
  "avio-bridge-core",
@@ -260,14 +260,14 @@ dependencies = [
 
 [[package]]
 name = "avio-bridge-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "nusb",
 ]
 
 [[package]]
 name = "avio-link-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "heapless",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "avio-link-tcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-link-proto",
  "heapless",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "avio-link-web"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-link-tcp",
  "embedded-io-adapters",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "avio-linkctl"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "avio-link-proto",
  "carplay-airplay",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "avio-usbmux"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "nusb",
  "pem 3.0.6",
@@ -426,7 +426,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "carplay-airplay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -1029,11 +1029,11 @@ dependencies = [
 
 [[package]]
 name = "iap2-csm"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "iap2-link"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "indexmap"
