@@ -3,7 +3,7 @@
 //! `avio-linkctl [--addr 10.10.10.1:42069] [--key FILE] <command>`
 //!
 //! `pair`      give an unpaired dongle the key (a fresh one is generated if the file is missing)
-//! System:     `kernel`, `firmware`, `uptime`, `reboot`
+//! System:     `kernel`, `firmware`, `build`, `uptime`, `reboot`
 //! Android:    `phone` (state of the phone side), `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
 //!             tunnel and prints what the phone answers)
@@ -53,6 +53,7 @@ fn main() {
         "pair" => (0, 0),
         "kernel" => (system::COMMAND_TYPE, SystemCommand::KernelVersion as u8),
         "firmware" => (system::COMMAND_TYPE, SystemCommand::FirmwareVersion as u8),
+        "build" => (system::COMMAND_TYPE, SystemCommand::BuildInfo as u8),
         "uptime" => (system::COMMAND_TYPE, SystemCommand::Uptime as u8),
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
