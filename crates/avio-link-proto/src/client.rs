@@ -159,8 +159,10 @@ impl Connection {
 
     /// Replaces the dongle's `avio-bridge` with `image` (the `avio-bridge-armv7` release asset).
     /// The dongle checks the SHA-256 computed here and that the file is an ELF of its own machine
-    /// before it swaps it in, keeps the old binary, and restarts the bridge, which closes this
-    /// connection. `progress` gets the number of bytes the dongle has received so far. Needs an
+    /// before it accepts it; it then keeps the old binary and restarts the bridge, which closes this
+    /// connection, and a helper swaps the new binary in while the bridge is down (the flash has no
+    /// room for two copies). `Ok` means the dongle accepted it, not that it is installed: the
+    /// version the bridge reports afterwards (`BuildInfo`) says so. `progress` gets the number of bytes the dongle has received so far. Needs an
     /// [`init`](Self::init)ialised connection; takes a few seconds.
     pub fn update_bridge(&mut self, image: &[u8], mut progress: impl FnMut(usize)) -> io::Result<()> {
         use sha2::{Digest, Sha256};
