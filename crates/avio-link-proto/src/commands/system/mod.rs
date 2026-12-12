@@ -54,8 +54,9 @@ fn read_text(path: &str) -> Vec<u8> {
 
 /// The build-info file is written when the image is built, so a bridge that was updated since
 /// (over the link or by hand) would still be reported as the image's. The running binary knows its
-/// own release: it replaces `bridge=` and drops the commit it cannot vouch for.
-fn build_info(file: &[u8], running: &str) -> Vec<u8> {
+/// own release and commit: it replaces `bridge=` and `bridge_commit=`. A binary built without a
+/// known commit keeps the file's commit only while the file still names this release.
+fn build_info(file: &[u8], running: &str, commit: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(file);
     let mut out = String::new();
     let mut stale = false;
@@ -70,13 +71,12 @@ fn build_info(file: &[u8], running: &str) -> Vec<u8> {
         }
     }
     out.push_str(&format!("bridge={running}\n"));
-    if !stale {
-        if let Some(commit) = text.lines().find_map(|line| line.strip_prefix("bridge_commit=")) {
-            out.push_str(&format!("bridge_commit={commit}\n"));
-        }
-    } else {
-        out.push_str("bridge_commit=unknown\n");
-    }
+    let file_commit = text.lines().find_map(|line| line.strip_prefix("bridge_commit="));
+    let commit = match (commit, file_commit) {
+        ("unknown", Some(file_commit)) if !stale => file_commit,
+        (commit, _) => commit,
+    };
+    out.push_str(&format!("bridge_commit={commit}\n"));
     out.trim_end().as_bytes().to_vec()
 }
 
@@ -88,7 +88,7 @@ pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
         }
         // An image without the file answers with an empty payload ("unknown"), not with no answer.
         SystemCommand::FirmwareVersion => Some(read_text("/etc/avio-link/version")),
-        SystemCommand::BuildInfo => Some(build_info(&read_text("/etc/avio-link/build-info"), env!("CARGO_PKG_VERSION"))),
+        SystemCommand::BuildInfo => Some(build_info(&read_text("/etc/avio-link/build-info"), env!("CARGO_PKG_VERSION"), env!("AVIO_BRIDGE_COMMIT"))),
         SystemCommand::Uptime => {
             let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
             let uptime_s = uptime.split_whitespace().next()?.parse::<f32>().ok()?;
@@ -125,12 +125,14 @@ mod tests {
     #[test]
     fn build_info_reports_the_running_bridge() {
         let file = b"firmware=0.1.0\nbridge=0.5.0\nbridge_commit=57ec670b2db5";
-        // Updated since the image was built: the file's version and commit are stale
-        assert_eq!(build_info(file, "0.8.0"), b"firmware=0.1.0\nbridge=0.8.0\nbridge_commit=unknown");
-        // Still the image's bridge: nothing changes
-        assert_eq!(build_info(file, "0.5.0"), b"firmware=0.1.0\nbridge=0.5.0\nbridge_commit=57ec670b2db5");
-        // No file (a development run): the running version still gets reported
-        assert_eq!(build_info(b"", "0.8.0"), b"bridge=0.8.0");
+        // Updated since the image was built: the running binary's release and commit
+        assert_eq!(build_info(file, "0.8.0", "abc123"), b"firmware=0.1.0\nbridge=0.8.0\nbridge_commit=abc123");
+        // Built without a commit and not the image's release: the file's commit would be wrong
+        assert_eq!(build_info(file, "0.8.0", "unknown"), b"firmware=0.1.0\nbridge=0.8.0\nbridge_commit=unknown");
+        // Still the image's release and built without a commit: the file's commit stands
+        assert_eq!(build_info(file, "0.5.0", "unknown"), b"firmware=0.1.0\nbridge=0.5.0\nbridge_commit=57ec670b2db5");
+        // No file (a development run): the running version and commit are reported
+        assert_eq!(build_info(b"", "0.8.0", "abc123"), b"bridge=0.8.0\nbridge_commit=abc123");
     }
 
     #[test]
