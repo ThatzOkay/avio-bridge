@@ -22,7 +22,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use avio_bridge_core::{Res, find_device, open_host_link};
@@ -57,6 +57,9 @@ const NON_PHONE_INTERFACES: [u8; 5] = [0x01, 0x03, 0x07, 0x08, 0x0e];
 
 /// Probes of one device that may fail before it is left alone until it is unplugged.
 const MAX_PROBE_FAILURES: u32 = 3;
+
+/// How often an idle relay looks for a phone on the host port.
+const ATTACH_SCAN: Duration = Duration::from_secs(1);
 
 /// Failed AOA probes per device, so a device that is not a phone (a stick, say) is not opened
 /// again every time the relay arms. Entries go when the device does.
@@ -332,8 +335,13 @@ pub fn run() -> ! {
     let mut live = false;
     let mut pending: Vec<u8> = Vec::new();
     let mut published = None;
+    // Whether a phone candidate sits on the host port while idle; read from the descriptors
+    // only (see `find_phone`), so the phone is left alone.
+    let mut attached = false;
+    let mut last_scan = Instant::now() - ATTACH_SCAN;
     loop {
         let state = match (&phone, live) {
+            (None, _) if attached => PhoneState::Attached,
             (None, _) => PhoneState::None,
             (Some(_), false) => PhoneState::Armed,
             (Some(_), true) => PhoneState::Live,
@@ -360,6 +368,10 @@ pub fn run() -> ! {
             }
             pending.clear();
             live = false;
+            if last_scan.elapsed() >= ATTACH_SCAN {
+                last_scan = Instant::now();
+                attached = matches!(find_phone(), Ok(Some(_)));
+            }
             thread::sleep(Duration::from_millis(200));
             continue;
         }

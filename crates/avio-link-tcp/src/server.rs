@@ -10,10 +10,10 @@ use std::{
 
 use avio_link_proto::{
     Message, encode,
-    auth::{Key, SEC_NONE},
+    auth::{Key, SEC_NONE, Session},
     commands::{
         android::{
-            AndroidCommand, COMMAND_TYPE as ANDROID, PhoneState, request_reset, session_wanted, set_session_wanted,
+            AndroidCommand, COMMAND_TYPE as ANDROID, PhoneState, phone_state, request_reset, session_wanted, set_session_wanted,
         },
         carplay::{COMMAND_TYPE as CARPLAY, CarplayCommand, CarplayState},
     },
@@ -131,11 +131,13 @@ impl TcpServer {
                 // stay in order.
                 let (chunks_tx, mut chunks) = mpsc::channel::<Vec<u8>>(8);
                 let mut pump: Option<JoinHandle<()>> = None;
-                let mut session = None;
+                let mut session: Option<Session> = None;
                 let mut watch = tokio::time::interval(Duration::from_millis(500));
                 // Frames of the CarPlay streams for Avio; `carplay_open` once Avio started a session.
                 let (carplay_tx, mut carplay_rx) = mpsc::channel::<Vec<u8>>(64);
                 let mut carplay_open = false;
+                // The phone state last sent to a subscriber (`PhoneEvents`); `None` if not subscribed.
+                let mut phone_events: Option<PhoneState> = None;
 
                 loop {
                     let outcome = select! {
@@ -144,7 +146,24 @@ impl TcpServer {
                             if pump.is_some() && !session_wanted() {
                                 break;
                             }
-                            continue;
+                            // Tell a subscriber when the phone state changed.
+                            let now = phone_state();
+                            if phone_events.is_none_or(|sent| sent == now) {
+                                continue;
+                            }
+                            phone_events = Some(now);
+                            let mut message = Message {
+                                proto_version: PROTO_VERSION,
+                                cmd_type: ANDROID,
+                                cmd: AndroidCommand::PhoneEvents as u8,
+                                sec: SEC_NONE,
+                                payload: heapless::Vec::from_slice(&[now as u8]).expect("one byte fits"),
+                            };
+                            let Some(active) = session.as_mut() else { continue };
+                            if active.seal(&mut message).is_err() {
+                                continue;
+                            }
+                            Outcome::Answer(Some(message))
                         }
                         frame = frames.recv() => match frame {
                             Some(Ok(message)) => auth.handle(message, &mut session, &*callback),
@@ -205,6 +224,21 @@ impl TcpServer {
                                 proto_version: PROTO_VERSION,
                                 cmd_type: ANDROID,
                                 cmd: AndroidCommand::Open as u8,
+                                sec: SEC_NONE,
+                                payload: heapless::Vec::from_slice(&[state as u8]).expect("one byte fits"),
+                            };
+                            if session.as_mut().is_some_and(|s| s.seal(&mut message).is_err()) {
+                                continue;
+                            }
+                            Some(message)
+                        }
+                        Outcome::PhoneEvents => {
+                            let state = phone_state();
+                            phone_events = Some(state);
+                            let mut message = Message {
+                                proto_version: PROTO_VERSION,
+                                cmd_type: ANDROID,
+                                cmd: AndroidCommand::PhoneEvents as u8,
                                 sec: SEC_NONE,
                                 payload: heapless::Vec::from_slice(&[state as u8]).expect("one byte fits"),
                             };

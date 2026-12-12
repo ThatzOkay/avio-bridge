@@ -185,3 +185,33 @@ async fn tunnels_android_bytes_both_ways() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_a_subscriber_when_the_phone_state_changes() {
+    use avio_link_proto::commands::android::{phone_state, set_phone_state};
+
+    let file = key_file("phone-events");
+    let key = Key::generate().unwrap();
+    key.save(&file).unwrap();
+    let addr = start(&file).await;
+
+    tokio::task::spawn_blocking(move || {
+        let mut c = connect(addr);
+        assert_eq!(c.init(&key).unwrap(), Init::Authenticated);
+        // The server checks for a change every half second.
+        c.set_timeout(Duration::from_millis(1500)).unwrap();
+        set_phone_state(PhoneState::None);
+        assert_eq!(c.watch_phone().unwrap(), PhoneState::None);
+        // Nothing changed: no event.
+        assert!(c.next_phone_event().is_err());
+
+        set_phone_state(PhoneState::Attached);
+        assert_eq!(c.next_phone_event().unwrap(), PhoneState::Attached);
+        set_phone_state(PhoneState::Armed);
+        assert_eq!(c.next_phone_event().unwrap(), PhoneState::Armed);
+        assert_eq!(phone_state(), PhoneState::Armed);
+        set_phone_state(PhoneState::None);
+    })
+    .await
+    .unwrap();
+}
