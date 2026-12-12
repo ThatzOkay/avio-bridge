@@ -1,6 +1,6 @@
 [package]
 name = "iap2-link"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "iAP2 link layer engine (sans-IO), from LIVI"

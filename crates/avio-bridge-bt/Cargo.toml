@@ -1,6 +1,6 @@
 [package]
 name = "avio-bridge-bt"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Bluetooth plumbing for the avio-link dongle: SDP records on BlueZ 4 and RFCOMM servers"
