@@ -55,6 +55,7 @@ impl Auth {
         let is_system = message.cmd_type == SYSTEM;
         let is_init = is_system && message.cmd == SystemCommand::Init as u8;
         let is_pair = is_system && message.cmd == SystemCommand::Pair as u8;
+        let is_unpair = is_system && message.cmd == SystemCommand::Unpair as u8;
 
         // Init: the only frame (besides the first Pair) that may come without a tag.
         if is_init {
@@ -121,7 +122,21 @@ impl Auth {
             }
         }
 
-        let mut response = if is_pair {
+        let mut response = if is_unpair {
+            // Only reached through an authenticated session: the tag was checked above, and an
+            // unpaired dongle has nothing to forget.
+            match std::fs::remove_file(&self.key_file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("unpair: {e}");
+                    return Outcome::Answer(None);
+                }
+            }
+            *self.key.lock().expect("key lock") = None;
+            eprintln!("unpaired, key removed from {}", self.key_file.display());
+            reply(&message, &[])
+        } else if is_pair {
             // Unpaired: first come, first served, and the socket is bound to the USB link.
             // Paired: only reachable through an authenticated session (a re-key).
             let stored = Key::from_bytes(&message.payload).map_err(|e| e.to_string()).and_then(|new| {
@@ -149,8 +164,8 @@ impl Auth {
                 return Outcome::Answer(None);
             }
         }
-        // A new key invalidates the session that was set up with the old one.
-        if is_pair {
+        // A new or removed key invalidates the session that was set up with the old one.
+        if is_pair || is_unpair {
             *session = None;
         }
         Outcome::Answer(response)

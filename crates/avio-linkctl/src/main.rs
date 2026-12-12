@@ -3,6 +3,7 @@
 //! `avio-linkctl [--addr 10.10.10.1:42069] [--key FILE] <command>`
 //!
 //! `pair`      give an unpaired dongle the key (a fresh one is generated if the file is missing)
+//! `unpair`    make the dongle forget the key, so it can be paired again
 //! System:     `kernel`, `firmware`, `build`, `uptime`, `reboot`
 //! Android:    `phone` (state of the phone side), `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
@@ -58,7 +59,7 @@ fn main() {
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
-        "data" | "carplay" => (0, 0),
+        "data" | "carplay" | "unpair" => (0, 0),
         "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
         "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
@@ -96,6 +97,11 @@ fn main() {
         fail("dongle", "not paired yet, run `avio-linkctl pair` first");
     }
 
+    if command == "unpair" {
+        dongle.unpair().unwrap_or_else(|e| fail("unpair", e));
+        println!("unpaired");
+        return;
+    }
     if command == "data" {
         return tunnel::data(dongle);
     }

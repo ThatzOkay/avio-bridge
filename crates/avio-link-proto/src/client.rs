@@ -127,6 +127,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Makes the dongle forget the key, so it can be paired again. Needs an
+    /// [`init`](Self::init)ialised connection; the dongle is unpaired afterwards.
+    pub fn unpair(&mut self) -> io::Result<()> {
+        self.send(COMMAND_TYPE, SystemCommand::Unpair as u8, &[])?;
+        self.recv()?;
+        self.session = None;
+        Ok(())
+    }
+
     /// Sends one command and returns the answer. Commands that fail on the dongle are not
     /// answered, which shows up as a `WouldBlock`/`TimedOut` error.
     /// CarPlay stream frames that arrive meanwhile are kept for [`recv_stream`](Self::recv_stream).
