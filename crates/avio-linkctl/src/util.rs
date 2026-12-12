@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::exit};
 pub const DEFAULT_ADDR: &str = "10.10.10.1:42069";
 
 pub fn usage() -> ! {
-    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|kernel|firmware|build|uptime|reboot|phone|reset|data|carplay|mfi-cert|mfi-sign [CHALLENGE_HEX]");
+    eprintln!("usage: avio-linkctl [--addr {DEFAULT_ADDR}] [--key FILE] pair|unpair|kernel|firmware|build|uptime|reboot|phone|reset|data|carplay|mfi-cert|mfi-sign [CHALLENGE_HEX]");
     exit(2);
 }
 

@@ -16,6 +16,9 @@ pub enum SystemCommand {
     /// Text of `/etc/avio-link/build-info` (`key=value` lines: firmware, kernel release and commit,
     /// bridge version and commit); empty when the image has none.
     BuildInfo     = 0x07,
+    /// Forgets the shared key so the dongle can be paired again (see [`crate::auth`]); only
+    /// accepted from an authenticated session, answered by the transport.
+    Unpair        = 0x08,
 }
 
 impl TryFrom<u8> for SystemCommand {
@@ -30,6 +33,7 @@ impl TryFrom<u8> for SystemCommand {
             0x05 => Ok(Self::Init),
             0x06 => Ok(Self::Pair),
             0x07 => Ok(Self::BuildInfo),
+            0x08 => Ok(Self::Unpair),
             _ => Err(()),
         }
     }
@@ -54,7 +58,7 @@ pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
             let uptime_s = uptime.split_whitespace().next()?.parse::<f32>().ok()?;
             Some(uptime_s.to_le_bytes().to_vec())
         }
-        SystemCommand::Init | SystemCommand::Pair => None,
+        SystemCommand::Init | SystemCommand::Pair | SystemCommand::Unpair => None,
         SystemCommand::Reboot => {
             // Attempt to reboot the system
             std::process::Command::new("reboot").spawn().ok()?;
@@ -65,6 +69,11 @@ pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpair_is_a_command() {
+        assert!(matches!(SystemCommand::try_from(0x08), Ok(SystemCommand::Unpair)));
+    }
 
     #[test]
     fn build_info_is_a_command() {
