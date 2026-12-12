@@ -27,6 +27,8 @@ pub(crate) enum Outcome {
     Data(Vec<u8>),
     /// Avio asks for a fresh Android Auto session.
     Open,
+    /// Avio subscribes to phone state changes.
+    PhoneEvents,
     /// Avio starts or ends a wireless CarPlay session, or sends a frame of one of its streams.
     CarplayOpen,
     CarplayState,
@@ -97,6 +99,10 @@ impl Auth {
 
         if message.cmd_type == ANDROID && message.cmd == AndroidCommand::Open as u8 {
             return Outcome::Open;
+        }
+
+        if message.cmd_type == ANDROID && message.cmd == AndroidCommand::PhoneEvents as u8 {
+            return Outcome::PhoneEvents;
         }
 
         if message.cmd_type == CARPLAY {

@@ -156,6 +156,26 @@ impl Connection {
         Ok(answer?.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8))
     }
 
+    /// Subscribes this connection to phone state changes and returns the current state. Read
+    /// the changes with [`next_phone_event`](Self::next_phone_event). Needs a dongle that knows
+    /// `PhoneEvents`: an older one does not answer, which shows up as a timeout error. Use a
+    /// connection of its own.
+    pub fn watch_phone(&mut self) -> io::Result<PhoneState> {
+        let answer = self.request(android::COMMAND_TYPE, AndroidCommand::PhoneEvents as u8, &[])?;
+        Ok(answer.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8))
+    }
+
+    /// Waits for the next phone state change after [`watch_phone`](Self::watch_phone); a
+    /// timeout error just means nothing changed yet.
+    pub fn next_phone_event(&mut self) -> io::Result<PhoneState> {
+        loop {
+            let message = self.recv()?;
+            if message.cmd_type == android::COMMAND_TYPE && message.cmd == AndroidCommand::PhoneEvents as u8 {
+                return Ok(message.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8));
+            }
+        }
+    }
+
     /// Turns the authenticated connection into the Android Auto byte stream: bytes written to
     /// the [`DataWriter`] reach the phone, and what the phone sends is read from the
     /// [`DataReader`]. Both are plain `Read`/`Write`, so they can sit where a USB bulk

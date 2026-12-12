@@ -33,6 +33,10 @@ pub enum AndroidCommand {
     /// empty payload when it has no usable Bluetooth stack. This is the car address a phone
     /// should be told about in the service discovery response.
     BluetoothAddress = 0x06,
+    /// Subscribes the connection to phone state changes. Answers the current [`PhoneState`] (one
+    /// byte), then sends an unrequested frame of the same command with the new state byte
+    /// whenever it changes, so a client need not poll. Use a connection of its own.
+    PhoneEvents = 0x07,
 }
 
 /// How long the dongle tries to pair before it answers [`PairStatus::Failed`].
@@ -101,8 +105,7 @@ impl TryFrom<u8> for AndroidCommand {
             0x02 => Ok(Self::ResetSession),
             0x03 => Ok(Self::Data),
             0x04 => Ok(Self::Open),
-            0x05 => Ok(Self::BluetoothPair),
-            0x06 => Ok(Self::BluetoothAddress),
+            0x07 => Ok(Self::PhoneEvents),
             _ => Err(()),
         }
     }
@@ -114,6 +117,9 @@ pub enum PhoneState {
     None = 0,
     Armed = 1,
     Live = 2,
+    /// A device that may be a phone sits on the host port, but no session wants it: it is left
+    /// alone (not even opened) until Avio asks for one. Not verified to be an Android phone.
+    Attached = 3,
 }
 
 impl PhoneState {
@@ -121,6 +127,7 @@ impl PhoneState {
         match v {
             1 => Self::Armed,
             2 => Self::Live,
+            3 => Self::Attached,
             _ => Self::None,
         }
     }
@@ -160,7 +167,11 @@ pub fn run_command(cmd: AndroidCommand) -> Option<Vec<u8>> {
             Some(Vec::new())
         }
         // Carried by the transport, which owns the connection (see `avio-link-tcp`).
-        AndroidCommand::Data | AndroidCommand::Open | AndroidCommand::BluetoothPair | AndroidCommand::BluetoothAddress => None,
+        AndroidCommand::Data
+        | AndroidCommand::Open
+        | AndroidCommand::PhoneEvents
+        | AndroidCommand::BluetoothPair
+        | AndroidCommand::BluetoothAddress => None,
     }
 }
 
