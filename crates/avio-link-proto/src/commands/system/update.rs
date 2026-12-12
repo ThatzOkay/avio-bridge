@@ -13,15 +13,20 @@
 //!
 //! The binary is staged in RAM (`/tmp`) and hashed while it arrives. `Commit` checks size, hash and
 //! that it is an ELF for the same machine as the running binary, keeps the running one in
-//! `/tmp/avio-bridge.previous`, and replaces it. The rootfs has no room for both, so the old file is
-//! removed first; if writing the new one fails the old one is put back. After `Commit` has been
-//! answered the process exits and `supervise` starts the new binary.
+//! `/tmp/avio-bridge.previous`, and answers `Ok`. The process then exits and a helper that outlives
+//! it does the swap: the rootfs (jffs2) has no room for two copies, and the space of the old file
+//! is only freed once no process runs it any more, so the old file can only be replaced after the
+//! exit. The helper checks the written file against the hash and puts the old one back if that
+//! fails. `supervise` starts whatever is at the target path within 10 s; nothing starts it while
+//! it is not executable, which it is not until it is complete. The client learns the result from
+//! the version the bridge reports afterwards.
 
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
+    process::{Command, Stdio},
     sync::Mutex,
     time::Duration,
 };
@@ -81,7 +86,7 @@ pub enum Status {
     BadImage = 4,
     /// Not an ELF binary for this machine.
     WrongBinary = 5,
-    /// Reading or writing a file failed; on a failed install the old binary has been put back.
+    /// Reading or writing a file failed before the install was started.
     Io = 6,
 }
 
@@ -144,15 +149,25 @@ pub fn run(payload: &[u8]) -> Vec<u8> {
                 Ok(path) if !path.to_string_lossy().ends_with(" (deleted)") => path,
                 _ => return answer(Status::Io, 0),
             };
-            let result = commit(&mut upload, Path::new(STAGING), &target, Path::new(PREVIOUS));
-            if result.0 == Status::Ok {
-                std::thread::spawn(|| {
-                    std::thread::sleep(RESTART_DELAY);
-                    eprintln!("bridge update installed, restarting");
-                    std::process::exit(0);
-                });
+            match verify(&mut upload, Path::new(STAGING), &target)
+                .and_then(|(received, expected)| {
+                    install(Path::new(STAGING), &target, Path::new(PREVIOUS), &expected, std::process::id())
+                        .map(|()| received)
+                        .map_err(|e| {
+                            eprintln!("bridge update: cannot start the install: {e}");
+                            (Status::Io, received)
+                        })
+                }) {
+                Ok(received) => {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(RESTART_DELAY);
+                        eprintln!("bridge update verified, restarting so the helper can install it");
+                        std::process::exit(0);
+                    });
+                    (Status::Ok, received)
+                }
+                Err(result) => result,
             }
-            result
         }
         Some(Op::Abort) => {
             *upload = None;
@@ -204,36 +219,27 @@ fn chunk(upload: &mut Option<Upload>, args: &[u8]) -> (Status, u32) {
     (Status::Ok, upload.received)
 }
 
-fn commit(upload: &mut Option<Upload>, staging: &Path, target: &Path, previous: &Path) -> (Status, u32) {
-    let Some(done) = upload.take() else { return (Status::NoUpload, 0) };
+/// Checks the finished upload; returns the bytes received and the hash they matched.
+fn verify(upload: &mut Option<Upload>, staging: &Path, target: &Path) -> Result<(u32, [u8; 32]), (Status, u32)> {
+    let Some(done) = upload.take() else { return Err((Status::NoUpload, 0)) };
     let Upload { file, hasher, size, received, expected } = done;
     drop(file);
     if received != size {
-        return (Status::BadImage, received);
+        return Err((Status::BadImage, received));
     }
     if hasher.finalize()[..] != expected[..] {
         fs::remove_file(staging).ok();
-        return (Status::BadImage, received);
+        return Err((Status::BadImage, received));
     }
     match same_machine(staging, target) {
-        Ok(true) => {}
+        Ok(true) => Ok((received, expected)),
         Ok(false) => {
             fs::remove_file(staging).ok();
-            return (Status::WrongBinary, received);
+            Err((Status::WrongBinary, received))
         }
         Err(e) => {
             eprintln!("bridge update: {e}");
-            return (Status::Io, received);
-        }
-    }
-    match install(staging, target, previous, &expected) {
-        Ok(()) => {
-            fs::remove_file(staging).ok();
-            (Status::Ok, received)
-        }
-        Err(e) => {
-            eprintln!("bridge update: install failed, old binary restored: {e}");
-            (Status::Io, received)
+            Err((Status::Io, received))
         }
     }
 }
@@ -249,59 +255,46 @@ fn same_machine(new: &Path, current: &Path) -> io::Result<bool> {
     Ok(new[..4] == *b"\x7fELF" && new[..6] == current[..6] && new[18..20] == current[18..20])
 }
 
-fn sha256_of(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            return Ok(hasher.finalize().into());
-        }
-        hasher.update(&buf[..n]);
-    }
+/// Run by a helper that outlives the bridge: `sh -c SWAP sh PID STAGING TARGET PREVIOUS SHA256_HEX`.
+/// Waits until the bridge is gone (its old file only frees its space then), writes the new file
+/// without the execute bit, and makes it executable only once it matches the hash. If it does not
+/// (a full or failing flash), the old one is put back.
+const SWAP: &str = r#"
+while kill -0 "$1" 2>/dev/null; do sleep 1; done
+rm -f "$3"
+if cp "$2" "$3" && sync && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$5" ]; then
+    chmod 0755 "$3"
+    rm -f "$2"
+else
+    echo "bridge update: the new binary did not install, putting the old one back" >&2
+    rm -f "$3"
+    cp "$4" "$3" && chmod 0755 "$3"
+fi
+sync
+"#;
+
+fn swap_command(program: &mut Command, pid: u32, staging: &Path, target: &Path, previous: &Path, expected: &[u8; 32]) {
+    program
+        .args(["-c", SWAP, "sh"])
+        .arg(pid.to_string())
+        .arg(staging)
+        .arg(target)
+        .arg(previous)
+        .arg(expected.iter().map(|b| format!("{b:02x}")).collect::<String>());
 }
 
-fn write_target(source: &Path, target: &Path) -> io::Result<()> {
-    // The running binary cannot be overwritten (ETXTBSY), but it can be unlinked.
-    fs::remove_file(target)?;
-    let mut input = File::open(source)?;
-    let mut output = File::create(target)?;
-    io::copy(&mut input, &mut output)?;
-    output.set_permissions(fs::Permissions::from_mode(0o755))?;
-    output.sync_all()
-}
-
-/// Keeps the old binary in `previous`, replaces `target` with `staging` and checks the result. Any
-/// failure after the old binary was removed puts it back.
-fn install(staging: &Path, target: &Path, previous: &Path, expected: &[u8; 32]) -> io::Result<()> {
-    if target.exists() {
-        fs::copy(target, previous)?;
-    }
-    let written = write_target(staging, target).and_then(|()| {
-        if &sha256_of(target)? == expected {
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "installed file does not match its hash"))
-        }
-    });
-    if let Err(e) = written {
-        if previous.exists() {
-            restore(previous, target);
-        }
-        return Err(e);
-    }
+/// Keeps the old binary in `previous` and starts the helper that swaps in `staging` once process
+/// `pid` has exited.
+fn install(staging: &Path, target: &Path, previous: &Path, expected: &[u8; 32], pid: u32) -> io::Result<()> {
+    fs::copy(target, previous)?;
+    // Not executable: it is a copy to restore from, and a restore must not run half written.
+    fs::set_permissions(previous, fs::Permissions::from_mode(0o644))?;
+    // Its own session, so that it survives the bridge and its process group.
+    let mut helper = Command::new("setsid");
+    helper.arg("sh");
+    swap_command(&mut helper, pid, staging, target, previous, expected);
+    helper.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     Ok(())
-}
-
-fn restore(previous: &Path, target: &Path) {
-    fs::remove_file(target).ok();
-    match fs::copy(previous, target) {
-        Ok(_) => {
-            fs::set_permissions(target, fs::Permissions::from_mode(0o755)).ok();
-        }
-        Err(e) => eprintln!("bridge update: cannot restore {}: {e} (a copy is in {})", target.display(), previous.display()),
-    }
 }
 
 #[cfg(test)]
@@ -337,6 +330,16 @@ mod tests {
         }
     }
 
+    // Runs the swap helper to the end, as `install` would after the bridge has exited
+    fn swap(staging: &Path, target: &Path, previous: &Path, expected: &[u8; 32]) {
+        let mut gone = Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let mut sh = Command::new("sh");
+        swap_command(&mut sh, pid, staging, target, previous, expected);
+        assert!(sh.status().unwrap().success());
+    }
+
     #[test]
     fn the_update_replaces_the_binary_and_keeps_the_old_one() {
         let d = dir("ok");
@@ -345,7 +348,12 @@ mod tests {
         let image = elf(40, 7);
         let mut upload = None;
         send(&mut upload, &staging, &image);
-        assert_eq!(commit(&mut upload, &staging, &target, &previous).0, Status::Ok);
+        let (received, expected) = verify(&mut upload, &staging, &target).unwrap();
+        assert_eq!(received as usize, image.len());
+
+        // The part `install` does before the helper
+        fs::copy(&target, &previous).unwrap();
+        swap(&staging, &target, &previous, &expected);
         assert_eq!(fs::read(&target).unwrap(), image);
         assert_eq!(fs::read(&previous).unwrap(), elf(40, 1));
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
@@ -354,13 +362,46 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_swap_puts_the_old_binary_back() {
+        let d = dir("restore");
+        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        fs::write(&target, elf(40, 1)).unwrap();
+        fs::write(&previous, elf(40, 1)).unwrap();
+        fs::write(&staging, elf(40, 7)).unwrap();
+        // A hash the staged file does not have, as if the flash had written it wrongly
+        swap(&staging, &target, &previous, &[0; 32]);
+        assert_eq!(fs::read(&target).unwrap(), elf(40, 1));
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_swap_waits_for_the_bridge_to_exit() {
+        let d = dir("wait");
+        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        fs::write(&target, elf(40, 1)).unwrap();
+        fs::write(&staging, elf(40, 7)).unwrap();
+        let hash: [u8; 32] = Sha256::digest(elf(40, 7)).into();
+        let mut running = Command::new("sleep").arg("2").spawn().unwrap();
+        let mut sh = Command::new("sh");
+        swap_command(&mut sh, running.id(), &staging, &target, &previous, &hash);
+        let mut helper = sh.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(fs::read(&target).unwrap(), elf(40, 1), "replaced while the bridge still ran");
+        running.wait().unwrap();
+        assert!(helper.wait().unwrap().success());
+        assert_eq!(fs::read(&target).unwrap(), elf(40, 7));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn a_binary_for_another_machine_is_refused() {
         let d = dir("machine");
-        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        let (staging, target) = (d.join("new"), d.join("bridge"));
         fs::write(&target, elf(40, 1)).unwrap();
         let mut upload = None;
         send(&mut upload, &staging, &elf(62, 7));
-        assert_eq!(commit(&mut upload, &staging, &target, &previous).0, Status::WrongBinary);
+        assert_eq!(verify(&mut upload, &staging, &target).unwrap_err().0, Status::WrongBinary);
         assert_eq!(fs::read(&target).unwrap(), elf(40, 1));
         fs::remove_dir_all(d).unwrap();
     }
@@ -368,13 +409,13 @@ mod tests {
     #[test]
     fn a_corrupt_upload_is_refused() {
         let d = dir("hash");
-        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        let (staging, target) = (d.join("new"), d.join("bridge"));
         fs::write(&target, elf(40, 1)).unwrap();
         let mut upload = None;
         let image = elf(40, 7);
         assert_eq!(begin(&mut upload, &begin_request(image.len() as u32, &[0; 32])[1..], &staging).0, Status::Ok);
         assert_eq!(chunk(&mut upload, &chunk_request(0, &image)[1..]).0, Status::Ok);
-        assert_eq!(commit(&mut upload, &staging, &target, &previous).0, Status::BadImage);
+        assert_eq!(verify(&mut upload, &staging, &target).unwrap_err().0, Status::BadImage);
         assert_eq!(fs::read(&target).unwrap(), elf(40, 1));
         fs::remove_dir_all(d).unwrap();
     }
@@ -382,14 +423,14 @@ mod tests {
     #[test]
     fn an_incomplete_upload_cannot_be_committed() {
         let d = dir("short");
-        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        let (staging, target) = (d.join("new"), d.join("bridge"));
         fs::write(&target, elf(40, 1)).unwrap();
         let mut upload = None;
         let image = elf(40, 7);
         let hash: [u8; 32] = Sha256::digest(&image).into();
         begin(&mut upload, &begin_request(image.len() as u32, &hash)[1..], &staging);
         chunk(&mut upload, &chunk_request(0, &image[..50])[1..]);
-        assert_eq!(commit(&mut upload, &staging, &target, &previous), (Status::BadImage, 50));
+        assert_eq!(verify(&mut upload, &staging, &target).unwrap_err(), (Status::BadImage, 50));
         assert_eq!(fs::read(&target).unwrap(), elf(40, 1));
         fs::remove_dir_all(d).unwrap();
     }
@@ -414,7 +455,7 @@ mod tests {
         let staging = d.join("new");
         let mut upload = None;
         assert_eq!(chunk(&mut upload, &chunk_request(0, &[1])[1..]).0, Status::NoUpload);
-        assert_eq!(commit(&mut upload, &staging, &d.join("t"), &d.join("p")).0, Status::NoUpload);
+        assert_eq!(verify(&mut upload, &staging, &d.join("t")).unwrap_err().0, Status::NoUpload);
         assert_eq!(begin(&mut upload, &[0; 10], &staging).0, Status::BadRequest);
         assert_eq!(begin(&mut upload, &begin_request(0, &[0; 32])[1..], &staging).0, Status::BadRequest);
         assert_eq!(begin(&mut upload, &begin_request(MAX_IMAGE + 1, &[0; 32])[1..], &staging).0, Status::BadRequest);

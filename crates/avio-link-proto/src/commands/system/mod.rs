@@ -52,6 +52,34 @@ fn read_text(path: &str) -> Vec<u8> {
     std::fs::read_to_string(path).map(|text| text.trim().as_bytes().to_vec()).unwrap_or_default()
 }
 
+/// The build-info file is written when the image is built, so a bridge that was updated since
+/// (over the link or by hand) would still be reported as the image's. The running binary knows its
+/// own release: it replaces `bridge=` and drops the commit it cannot vouch for.
+fn build_info(file: &[u8], running: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(file);
+    let mut out = String::new();
+    let mut stale = false;
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("bridge", version)) => stale = version.trim().trim_start_matches('v') != running,
+            Some(("bridge_commit", _)) => {}
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!("bridge={running}\n"));
+    if !stale {
+        if let Some(commit) = text.lines().find_map(|line| line.strip_prefix("bridge_commit=")) {
+            out.push_str(&format!("bridge_commit={commit}\n"));
+        }
+    } else {
+        out.push_str("bridge_commit=unknown\n");
+    }
+    out.trim_end().as_bytes().to_vec()
+}
+
 pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
     match cmd {
         SystemCommand::KernelVersion => {
@@ -60,7 +88,7 @@ pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
         }
         // An image without the file answers with an empty payload ("unknown"), not with no answer.
         SystemCommand::FirmwareVersion => Some(read_text("/etc/avio-link/version")),
-        SystemCommand::BuildInfo => Some(read_text("/etc/avio-link/build-info")),
+        SystemCommand::BuildInfo => Some(build_info(&read_text("/etc/avio-link/build-info"), env!("CARGO_PKG_VERSION"))),
         SystemCommand::Uptime => {
             let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
             let uptime_s = uptime.split_whitespace().next()?.parse::<f32>().ok()?;
@@ -92,6 +120,17 @@ mod tests {
     #[test]
     fn build_info_is_a_command() {
         assert!(matches!(SystemCommand::try_from(0x07), Ok(SystemCommand::BuildInfo)));
+    }
+
+    #[test]
+    fn build_info_reports_the_running_bridge() {
+        let file = b"firmware=0.1.0\nbridge=0.5.0\nbridge_commit=57ec670b2db5";
+        // Updated since the image was built: the file's version and commit are stale
+        assert_eq!(build_info(file, "0.8.0"), b"firmware=0.1.0\nbridge=0.8.0\nbridge_commit=unknown");
+        // Still the image's bridge: nothing changes
+        assert_eq!(build_info(file, "0.5.0"), b"firmware=0.1.0\nbridge=0.5.0\nbridge_commit=57ec670b2db5");
+        // No file (a development run): the running version still gets reported
+        assert_eq!(build_info(b"", "0.8.0"), b"bridge=0.8.0");
     }
 
     #[test]
