@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/ThatzOkay/avio-bridge/compare/v0.7.0...v0.8.0) - 2026-12-12
+
+### Added
+
+- *(system)* BridgeUpdate command, the head unit sends a new avio-bridge over the link
+
 ## [0.7.0](https://github.com/ThatzOkay/avio-bridge/compare/v0.6.0...v0.7.0) - 2026-12-12
 
 ### Added
