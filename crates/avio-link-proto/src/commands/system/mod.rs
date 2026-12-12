@@ -1,6 +1,8 @@
 
 use crate::service::ServiceType;
 
+pub mod update;
+
 pub const COMMAND_TYPE: u8 = ServiceType::System as u8;
 
 #[repr(u8)]
@@ -19,6 +21,11 @@ pub enum SystemCommand {
     /// Forgets the shared key so the dongle can be paired again (see [`crate::auth`]); only
     /// accepted from an authenticated session, answered by the transport.
     Unpair        = 0x08,
+    /// Replaces `avio-bridge` with a binary the head unit sends, in steps (see [`update`]); answers
+    /// `[status, received]` to each. Only accepted from an authenticated session. After a
+    /// successful commit the bridge exits and `supervise` starts the new one, so the connection
+    /// drops.
+    BridgeUpdate  = 0x09,
 }
 
 impl TryFrom<u8> for SystemCommand {
@@ -34,6 +41,7 @@ impl TryFrom<u8> for SystemCommand {
             0x06 => Ok(Self::Pair),
             0x07 => Ok(Self::BuildInfo),
             0x08 => Ok(Self::Unpair),
+            0x09 => Ok(Self::BridgeUpdate),
             _ => Err(()),
         }
     }
@@ -44,7 +52,7 @@ fn read_text(path: &str) -> Vec<u8> {
     std::fs::read_to_string(path).map(|text| text.trim().as_bytes().to_vec()).unwrap_or_default()
 }
 
-pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
+pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
     match cmd {
         SystemCommand::KernelVersion => {
             let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
@@ -58,6 +66,7 @@ pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
             let uptime_s = uptime.split_whitespace().next()?.parse::<f32>().ok()?;
             Some(uptime_s.to_le_bytes().to_vec())
         }
+        SystemCommand::BridgeUpdate => Some(update::run(payload)),
         SystemCommand::Init | SystemCommand::Pair | SystemCommand::Unpair => None,
         SystemCommand::Reboot => {
             // Attempt to reboot the system
@@ -73,6 +82,11 @@ mod tests {
     #[test]
     fn unpair_is_a_command() {
         assert!(matches!(SystemCommand::try_from(0x08), Ok(SystemCommand::Unpair)));
+    }
+
+    #[test]
+    fn bridge_update_is_a_command() {
+        assert!(matches!(SystemCommand::try_from(0x09), Ok(SystemCommand::BridgeUpdate)));
     }
 
     #[test]

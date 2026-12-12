@@ -215,3 +215,38 @@ async fn tells_a_subscriber_when_the_phone_state_changes() {
     .await
     .unwrap();
 }
+
+/// A bridge update replaces the running binary, so it must never be reachable without the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_update_needs_an_authenticated_session() {
+    use avio_link_proto::commands::system::{COMMAND_TYPE, SystemCommand, update};
+
+    let file = key_file("update");
+    let server = new_tcp_server("127.0.0.1:0", &file, Some("lo")).await.unwrap();
+    let addr = server.listener.local_addr().unwrap();
+    tokio::spawn(server.run(|m| avio_link_proto::run_command(&m)));
+    let key = Key::generate().unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let begin = update::begin_request(100, &[0; 32]);
+
+        // Unpaired: ignored, nothing is staged.
+        let mut c = connect(addr);
+        assert!(c.request(COMMAND_TYPE, SystemCommand::BridgeUpdate as u8, &begin).is_err());
+        c.pair(&key).unwrap();
+
+        // Paired, but not authenticated: the connection is dropped.
+        let mut c = connect(addr);
+        assert!(c.request(COMMAND_TYPE, SystemCommand::BridgeUpdate as u8, &begin).is_err());
+
+        // Authenticated: Begin and Abort are answered (Commit is not tried: it would replace the test binary).
+        let mut c = connect(addr);
+        assert_eq!(c.init(&key).unwrap(), Init::Authenticated);
+        let answer = c.request(COMMAND_TYPE, SystemCommand::BridgeUpdate as u8, &begin).unwrap();
+        assert_eq!(answer.payload[0], update::Status::Ok as u8);
+        let answer = c.request(COMMAND_TYPE, SystemCommand::BridgeUpdate as u8, &[update::Op::Abort as u8]).unwrap();
+        assert_eq!(answer.payload[0], update::Status::Ok as u8);
+    })
+    .await
+    .unwrap();
+}

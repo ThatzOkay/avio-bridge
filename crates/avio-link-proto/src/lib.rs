@@ -110,7 +110,7 @@ pub fn decode(buf: &[u8]) -> Result<Message, DecodeError> {
 pub fn run_command(message: &Message) -> Option<Message> {
     let payload = match message.cmd_type {
         commands::system::COMMAND_TYPE => {
-            commands::system::run_command(commands::system::SystemCommand::try_from(message.cmd).ok()?)?
+            commands::system::run_command(commands::system::SystemCommand::try_from(message.cmd).ok()?, &message.payload)?
         }
         commands::android::COMMAND_TYPE => {
             commands::android::run_command(commands::android::AndroidCommand::try_from(message.cmd).ok()?)?

@@ -26,7 +26,10 @@ use crate::{
     commands::{
         android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneState},
         carplay::{self, CarplayCommand, CarplayState, Stream, StreamKind},
-        system::{COMMAND_TYPE, SystemCommand},
+        system::{
+            COMMAND_TYPE, SystemCommand,
+            update::{self, COMMIT_TIMEOUT, MAX_CHUNK, MAX_IMAGE, Status},
+        },
     },
     payload_len,
     shared::{CRC_SIZE, HEADER_SIZE, MAX_PACKET_SIZE, PROTO_VERSION},
@@ -134,6 +137,56 @@ impl Connection {
         self.recv()?;
         self.session = None;
         Ok(())
+    }
+
+    /// One step of a bridge update; anything but `Status::Ok` is an error.
+    fn update_step(&mut self, payload: &[u8]) -> io::Result<u32> {
+        let answer = self.request(COMMAND_TYPE, SystemCommand::BridgeUpdate as u8, payload).map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+                Error::new(e.kind(), "no answer: the dongle's avio-bridge is too old to update itself over the link")
+            }
+            _ => e,
+        })?;
+        let [status, received @ ..] = &answer.payload[..] else {
+            return Err(Error::new(ErrorKind::InvalidData, "empty answer to a bridge update step"));
+        };
+        let received = <[u8; 4]>::try_from(received).map(u32::from_le_bytes).unwrap_or(0);
+        match Status::from_u8(*status) {
+            Status::Ok => Ok(received),
+            status => Err(Error::other(format!("the dongle refused the bridge update: {status:?} (at byte {received})"))),
+        }
+    }
+
+    /// Replaces the dongle's `avio-bridge` with `image` (the `avio-bridge-armv7` release asset).
+    /// The dongle checks the SHA-256 computed here and that the file is an ELF of its own machine
+    /// before it swaps it in, keeps the old binary, and restarts the bridge, which closes this
+    /// connection. `progress` gets the number of bytes the dongle has received so far. Needs an
+    /// [`init`](Self::init)ialised connection; takes a few seconds.
+    pub fn update_bridge(&mut self, image: &[u8], mut progress: impl FnMut(usize)) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let size = u32::try_from(image.len()).ok().filter(|&size| size > 0 && size <= MAX_IMAGE)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the image is empty or too large"))?;
+        let hash: [u8; 32] = Sha256::digest(image).into();
+
+        self.update_step(&update::begin_request(size, &hash))?;
+        let mut sent = 0;
+        for part in image.chunks(MAX_CHUNK) {
+            let received = self.update_step(&update::chunk_request(sent as u32, part))?;
+            sent += part.len();
+            if received as usize != sent {
+                return Err(Error::new(ErrorKind::InvalidData, "the dongle lost track of the upload"));
+            }
+            progress(sent);
+        }
+
+        self.set_timeout(COMMIT_TIMEOUT)?;
+        let committed = self.update_step(&[update::Op::Commit as u8]);
+        self.set_timeout(TIMEOUT).ok();
+        if committed.is_err() {
+            self.update_step(&[update::Op::Abort as u8]).ok();
+        }
+        committed.map(|_| ())
     }
 
     /// Sends one command and returns the answer. Commands that fail on the dongle are not
