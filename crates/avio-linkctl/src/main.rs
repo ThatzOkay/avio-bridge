@@ -38,6 +38,7 @@ fn main() {
     let mut key_file = default_key_file();
     let mut command = None;
     let mut challenge = None;
+    let mut image_file = std::path::PathBuf::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -45,10 +46,14 @@ fn main() {
             "--key" => key_file = args.next().unwrap_or_else(|| usage()).into(),
             _ if command.is_none() => command = Some(a),
             _ if challenge.is_none() && command.as_deref() == Some("mfi-sign") => challenge = Some(a),
+            _ if image_file.as_os_str().is_empty() && command.as_deref() == Some("update-bridge") => image_file = a.into(),
             _ => usage(),
         }
     }
     let command = command.unwrap_or_else(|| usage());
+    if command == "update-bridge" && image_file.as_os_str().is_empty() {
+        usage();
+    }
 
     let (cmd_type, cmd) = match command.as_str() {
         "pair" => (0, 0),
@@ -59,7 +64,7 @@ fn main() {
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
-        "data" | "carplay" | "unpair" => (0, 0),
+        "data" | "carplay" | "unpair" | "update-bridge" => (0, 0),
         "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
         "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
@@ -100,6 +105,20 @@ fn main() {
     if command == "unpair" {
         dongle.unpair().unwrap_or_else(|e| fail("unpair", e));
         println!("unpaired");
+        return;
+    }
+    if command == "update-bridge" {
+        let image = std::fs::read(&image_file).unwrap_or_else(|e| fail(&format!("read {}", image_file.display()), e));
+        let mut last = 0;
+        dongle
+            .update_bridge(&image, |sent| {
+                if sent * 10 / image.len() > last {
+                    last = sent * 10 / image.len();
+                    eprintln!("{} %", last * 10);
+                }
+            })
+            .unwrap_or_else(|e| fail("update-bridge", e));
+        println!("installed, the bridge restarts now");
         return;
     }
     if command == "data" {
