@@ -13,6 +13,9 @@ pub enum SystemCommand {
     Init          = 0x05,
     /// Sets the shared key (see [`crate::auth`]), answered by the transport as well.
     Pair          = 0x06,
+    /// Text of `/etc/avio-link/build-info` (`key=value` lines: firmware, kernel release and commit,
+    /// bridge version and commit); empty when the image has none.
+    BuildInfo     = 0x07,
 }
 
 impl TryFrom<u8> for SystemCommand {
@@ -26,9 +29,15 @@ impl TryFrom<u8> for SystemCommand {
             0x04 => Ok(Self::Reboot),
             0x05 => Ok(Self::Init),
             0x06 => Ok(Self::Pair),
+            0x07 => Ok(Self::BuildInfo),
             _ => Err(()),
         }
     }
+}
+
+/// The trimmed text of a file, empty when it cannot be read.
+fn read_text(path: &str) -> Vec<u8> {
+    std::fs::read_to_string(path).map(|text| text.trim().as_bytes().to_vec()).unwrap_or_default()
 }
 
 pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
@@ -37,10 +46,9 @@ pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
             let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
             Some(kernel.trim().as_bytes().to_vec())
         }
-        SystemCommand::FirmwareVersion => {
-            let fw = std::fs::read_to_string("/etc/avio-link/version").ok()?;
-            Some(fw.trim().as_bytes().to_vec())
-        }
+        // An image without the file answers with an empty payload ("unknown"), not with no answer.
+        SystemCommand::FirmwareVersion => Some(read_text("/etc/avio-link/version")),
+        SystemCommand::BuildInfo => Some(read_text("/etc/avio-link/build-info")),
         SystemCommand::Uptime => {
             let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
             let uptime_s = uptime.split_whitespace().next()?.parse::<f32>().ok()?;
@@ -52,5 +60,27 @@ pub fn run_command(cmd: SystemCommand) -> Option<Vec<u8>> {
             std::process::Command::new("reboot").spawn().ok()?;
             Some(Vec::new())
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_info_is_a_command() {
+        assert!(matches!(SystemCommand::try_from(0x07), Ok(SystemCommand::BuildInfo)));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_empty_answer() {
+        assert!(read_text("/nonexistent/avio-link/build-info").is_empty());
+    }
+
+    #[test]
+    fn a_file_is_answered_trimmed() {
+        let path = std::env::temp_dir().join(format!("avio-build-info-{}", std::process::id()));
+        std::fs::write(&path, "firmware=0.1.0\nbridge=0.5.0\n").unwrap();
+        assert_eq!(read_text(path.to_str().unwrap()), b"firmware=0.1.0\nbridge=0.5.0");
+        std::fs::remove_file(path).unwrap();
     }
 }
