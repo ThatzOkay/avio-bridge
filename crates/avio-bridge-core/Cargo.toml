@@ -1,6 +1,6 @@
 [package]
 name = "avio-bridge-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Shared pieces of the avio-link bridge: host link to Avio, USB helpers, phone state"
