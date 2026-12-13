@@ -256,11 +256,13 @@ fn same_machine(new: &Path, current: &Path) -> io::Result<bool> {
 }
 
 /// Run by a helper that outlives the bridge: `sh -c SWAP sh PID STAGING TARGET PREVIOUS SHA256_HEX`.
-/// Waits until the bridge is gone (its old file only frees its space then), writes the new file
-/// without the execute bit, and makes it executable only once it matches the hash. If it does not
+/// Waits until the bridge is gone (its old file only frees its space then; a zombie, which nobody
+/// reaped, holds nothing, and `kill -0` still succeeds on it, so it counts as gone), writes the
+/// new file without the execute bit, and makes it executable only once it matches the hash. If it does not
 /// (a full or failing flash), the old one is put back.
 const SWAP: &str = r#"
-while kill -0 "$1" 2>/dev/null; do sleep 1; done
+running() { kill -0 "$1" 2>/dev/null && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
+while running "$1"; do sleep 1; done
 rm -f "$3"
 if cp "$2" "$3" && sync && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$5" ]; then
     chmod 0755 "$3"
@@ -391,6 +393,33 @@ mod tests {
         running.wait().unwrap();
         assert!(helper.wait().unwrap().success());
         assert_eq!(fs::read(&target).unwrap(), elf(40, 7));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    // A bridge nobody reaped (its supervisor is stopped) is a zombie: `kill -0` still succeeds on it
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_swap_does_not_wait_for_a_zombie() {
+        let d = dir("zombie");
+        let (staging, target, previous) = (d.join("new"), d.join("bridge"), d.join("previous"));
+        fs::write(&target, elf(40, 1)).unwrap();
+        fs::write(&staging, elf(40, 7)).unwrap();
+        let hash: [u8; 32] = Sha256::digest(elf(40, 7)).into();
+        let mut zombie = Command::new("true").spawn().unwrap();
+        let state = format!("/proc/{}/status", zombie.id());
+        while !fs::read_to_string(&state).is_ok_and(|status| status.contains("zombie")) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut sh = Command::new("sh");
+        swap_command(&mut sh, zombie.id(), &staging, &target, &previous, &hash);
+        let mut helper = sh.spawn().unwrap();
+        let started = std::time::Instant::now();
+        while helper.try_wait().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the swap waits for a zombie");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read(&target).unwrap(), elf(40, 7));
+        zombie.wait().unwrap();
         fs::remove_dir_all(d).unwrap();
     }
 
