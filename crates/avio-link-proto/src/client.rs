@@ -24,7 +24,7 @@ use crate::{
     Message, decode, encode,
     auth::{AuthError, Key, SEC_NONE, Session, random_nonce},
     commands::{
-        android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneState},
+        android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneInfo, PhoneState},
         carplay::{self, CarplayCommand, CarplayState, Stream, StreamKind},
         system::{
             COMMAND_TYPE, SystemCommand,
@@ -225,17 +225,28 @@ impl Connection {
     /// `PhoneEvents`: an older one does not answer, which shows up as a timeout error. Use a
     /// connection of its own.
     pub fn watch_phone(&mut self) -> io::Result<PhoneState> {
+        self.watch_phone_info().map(|info| info.state)
+    }
+
+    /// Like [`watch_phone`](Self::watch_phone), and says what kind of phone it is and how it is
+    /// connected, as far as the dongle knows (unknown for an older one).
+    pub fn watch_phone_info(&mut self) -> io::Result<PhoneInfo> {
         let answer = self.request(android::COMMAND_TYPE, AndroidCommand::PhoneEvents as u8, &[])?;
-        Ok(answer.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8))
+        Ok(PhoneInfo::decode(&answer.payload))
     }
 
     /// Waits for the next phone state change after [`watch_phone`](Self::watch_phone); a
     /// timeout error just means nothing changed yet.
     pub fn next_phone_event(&mut self) -> io::Result<PhoneState> {
+        self.next_phone_info().map(|info| info.state)
+    }
+
+    /// Like [`next_phone_event`](Self::next_phone_event), with the kind and the connection.
+    pub fn next_phone_info(&mut self) -> io::Result<PhoneInfo> {
         loop {
             let message = self.recv()?;
             if message.cmd_type == android::COMMAND_TYPE && message.cmd == AndroidCommand::PhoneEvents as u8 {
-                return Ok(message.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8));
+                return Ok(PhoneInfo::decode(&message.payload));
             }
         }
     }

@@ -16,10 +16,10 @@ use std::{
     os::fd::OwnedFd,
     sync::{
         Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use avio_bridge_bt::{rfcomm::Listener, sdp};
@@ -38,6 +38,8 @@ const HOSTAPD_CONF: &str = "/etc/hostapd.conf";
 const WIFI_INTERFACE: &str = "wlan0";
 /// How long the Bluetooth connection is kept after the handshake, for the phone to come over Wi-Fi.
 const HOLD: Duration = Duration::from_secs(30);
+/// How long a phone's Bluetooth connection waits for Avio to open a session.
+const IDLE_HOLD: Duration = Duration::from_secs(20);
 
 const WIFI_START_REQUEST: u16 = 1;
 const WIFI_INFO_REQUEST: u16 = 2;
@@ -212,6 +214,31 @@ pub fn start() {
     }
 }
 
+// Phone connections held while no session is wanted, see `wait_until_wanted`
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// True while a phone has connected over Bluetooth and waits for a session. Avio is told a phone
+/// is there (`PhoneState::Attached`), and opens the session the phone is waiting for.
+pub fn waiting() -> bool {
+    WAITING.load(Ordering::Acquire) > 0
+}
+
+/// A phone that connected while no session is wanted is not turned away: its connection is held
+/// for a while, so Avio can be told (see [`waiting`]) and open the session. True once a session
+/// is wanted, false when it did not come in time.
+fn wait_until_wanted() -> bool {
+    if WANTED.load(Ordering::Acquire) {
+        return true;
+    }
+    WAITING.fetch_add(1, Ordering::AcqRel);
+    let deadline = Instant::now() + IDLE_HOLD;
+    while !WANTED.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    WAITING.fetch_sub(1, Ordering::AcqRel);
+    WANTED.load(Ordering::Acquire)
+}
+
 /// Whether a session is wanted: phones are only accepted while it is.
 pub fn set_wanted(wanted: bool) {
     WANTED.store(wanted, Ordering::Release);
@@ -231,7 +258,7 @@ fn accept_bluetooth() {
         Err(e) => return log(&format!("RFCOMM channel {CHANNEL}: {e}")),
     };
     while let Ok((fd, peer)) = listener.accept() {
-        if !WANTED.load(Ordering::Acquire) {
+        if !wait_until_wanted() {
             continue;
         }
         log(&format!("Bluetooth connection from {peer}"));
@@ -279,7 +306,7 @@ fn accept_hands_free() {
         Err(e) => return log(&format!("RFCOMM channel {HANDS_FREE_CHANNEL}: {e}")),
     };
     while let Ok((fd, peer)) = listener.accept() {
-        if !WANTED.load(Ordering::Acquire) {
+        if !wait_until_wanted() {
             continue;
         }
         log(&format!("hands-free connection from {peer}"));
