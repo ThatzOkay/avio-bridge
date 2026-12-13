@@ -186,6 +186,9 @@ async fn tunnels_android_bytes_both_ways() {
     .unwrap();
 }
 
+// The phone state is one value for the whole process: the tests that set it take turns
+static PHONE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tells_a_subscriber_when_the_phone_state_changes() {
     use avio_link_proto::commands::android::{phone_state, set_phone_state};
@@ -196,6 +199,7 @@ async fn tells_a_subscriber_when_the_phone_state_changes() {
     let addr = start(&file).await;
 
     tokio::task::spawn_blocking(move || {
+        let _turn = PHONE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = connect(addr);
         assert_eq!(c.init(&key).unwrap(), Init::Authenticated);
         // The server checks for a change every half second.
@@ -211,6 +215,40 @@ async fn tells_a_subscriber_when_the_phone_state_changes() {
         assert_eq!(c.next_phone_event().unwrap(), PhoneState::Armed);
         assert_eq!(phone_state(), PhoneState::Armed);
         set_phone_state(PhoneState::None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_event_says_what_kind_of_phone_and_how_it_is_connected() {
+    use avio_link_proto::commands::android::{PhoneInfo, PhoneKind, PhoneTransport, set_phone_info};
+
+    let file = key_file("phone-events-info");
+    let key = Key::generate().unwrap();
+    key.save(&file).unwrap();
+    let addr = start(&file).await;
+
+    tokio::task::spawn_blocking(move || {
+        let _turn = PHONE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = connect(addr);
+        assert_eq!(c.init(&key).unwrap(), Init::Authenticated);
+        c.set_timeout(Duration::from_millis(1500)).unwrap();
+        set_phone_info(PhoneInfo::default());
+        assert_eq!(c.watch_phone_info().unwrap(), PhoneInfo::default());
+
+        let wireless = PhoneInfo {
+            state: PhoneState::Attached,
+            kind: PhoneKind::Android,
+            transport: PhoneTransport::Wireless,
+        };
+        set_phone_info(wireless);
+        assert_eq!(c.next_phone_info().unwrap(), wireless);
+        // Same state, other connection: still an event
+        let usb = PhoneInfo { transport: PhoneTransport::Usb, ..wireless };
+        set_phone_info(usb);
+        assert_eq!(c.next_phone_info().unwrap(), usb);
+        set_phone_info(PhoneInfo::default());
     })
     .await
     .unwrap();

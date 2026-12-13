@@ -27,7 +27,7 @@ use std::{
 
 use avio_bridge_core::{Res, find_device, open_host_link};
 use avio_link_proto::commands::android::{
-    PhoneState, note_armed, session_wanted, set_phone_state, set_session_wanted, take_reset_request,
+    PhoneInfo, PhoneKind, PhoneState, PhoneTransport, note_armed, session_wanted, set_phone_info, set_session_wanted, take_reset_request,
 };
 use nusb::{
     descriptors::TransferType,
@@ -340,15 +340,32 @@ pub fn run() -> ! {
     let mut attached = false;
     let mut last_scan = Instant::now() - ATTACH_SCAN;
     loop {
-        let state = match (&phone, live) {
-            (None, _) if attached => PhoneState::Attached,
-            (None, _) => PhoneState::None,
-            (Some(_), false) => PhoneState::Armed,
-            (Some(_), true) => PhoneState::Live,
+        // A phone on USB, or one that connected over Bluetooth and waits for a session
+        let wireless_waiting = phone.is_none() && wireless::waiting();
+        let info = match (&phone, live) {
+            (None, _) if attached => PhoneInfo {
+                state: PhoneState::Attached,
+                kind: PhoneKind::Android,
+                transport: PhoneTransport::Usb,
+            },
+            (None, _) if wireless_waiting => PhoneInfo {
+                state: PhoneState::Attached,
+                kind: PhoneKind::Android,
+                transport: PhoneTransport::Wireless,
+            },
+            (None, _) => PhoneInfo::default(),
+            (Some(p), live) => PhoneInfo {
+                state: if live { PhoneState::Live } else { PhoneState::Armed },
+                kind: PhoneKind::Android,
+                transport: match p.link {
+                    Link::Usb { .. } => PhoneTransport::Usb,
+                    Link::Tcp(_) => PhoneTransport::Wireless,
+                },
+            },
         };
-        if published != Some(state) {
-            set_phone_state(state);
-            published = Some(state);
+        if published != Some(info) {
+            set_phone_info(info);
+            published = Some(info);
         }
         if take_reset_request() {
             eprintln!("host asked for a fresh session: resetting the phone");
