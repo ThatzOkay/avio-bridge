@@ -100,6 +100,12 @@ fn bluetooth_pair(message: &avio_link_proto::Message) -> Option<avio_link_proto:
     } else {
         match avio_bridge_bt::bluez5::pair(&request.address) {
             Ok(already) => (PairStatus::Ok, already),
+            // A phone that cannot be reached over Bluetooth is no reason to end the Android Auto
+            // session: say there is no Bluetooth, so it goes on over USB
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("bluetooth pair {}: {e}, carrying on without Bluetooth", request.address);
+                (PairStatus::Unavailable, false)
+            }
             Err(e) => {
                 eprintln!("bluetooth pair {}: {e}", request.address);
                 (PairStatus::Failed, false)

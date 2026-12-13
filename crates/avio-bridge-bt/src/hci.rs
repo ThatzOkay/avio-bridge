@@ -27,6 +27,11 @@ pub const EVT_AUTHENTICATION_COMPLETE: u8 = 0x06;
 const EVT_COMMAND_COMPLETE: u8 = 0x0e;
 const EVT_COMMAND_STATUS: u8 = 0x0f;
 
+const OGF_LINK_CONTROL: u16 = 0x01;
+const OCF_CREATE_CONNECTION: u16 = 0x05;
+/// Command Status / Connection Complete status: an ACL link to that device exists already.
+const STATUS_ACL_EXISTS: u8 = 0x0b;
+
 const OGF_HOST_CONTROL: u16 = 0x03;
 const OCF_WRITE_CLASS_OF_DEVICE: u16 = 0x24;
 const OCF_READ_CLASS_OF_DEVICE: u16 = 0x23;
@@ -147,18 +152,43 @@ impl Hci {
         if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
+    fn write_command(&self, op: u16, params: &[u8]) -> io::Result<()> {
+        let mut packet = vec![PKT_COMMAND, op as u8, (op >> 8) as u8, params.len() as u8];
+        packet.extend_from_slice(params);
+        // SAFETY: the buffer is valid for `packet.len()` bytes.
+        let written = unsafe { libc::write(self.fd.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+        if written < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Pages the device at `address` (least significant byte first, as on the wire) and waits up to
+    /// `timeout` for the link. A device does not have to be discoverable to be paged, only
+    /// connectable; `bluetoothd` creates the device once the link is up. A link that exists already
+    /// counts as success.
+    pub fn create_connection(dev: u16, address: [u8; 6], timeout: Duration) -> io::Result<()> {
+        let op = opcode(OGF_LINK_CONTROL, OCF_CREATE_CONNECTION);
+        let hci = Self::bound(dev, &[EVT_COMMAND_STATUS, EVT_CONNECTION_COMPLETE], op)?;
+        hci.write_command(op, &create_connection_params(address))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(event) = hci.read_event(left)? else {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the device did not answer a page"));
+            };
+            match parse_connection_result(&event, op, address) {
+                Some(STATUS_OK) => return Ok(()),
+                Some(STATUS_ACL_EXISTS) => return Ok(()),
+                Some(status) => return Err(io::Error::other(format!("connecting failed with HCI status {status:#04x}"))),
+                None => {}
+            }
+        }
+    }
+
     /// Sends a command and returns the return parameters of its Command Complete, without the
     /// leading status byte (which is turned into an error when it is not zero).
     pub fn command(dev: u16, ogf: u16, ocf: u16, params: &[u8]) -> io::Result<Vec<u8>> {
         let op = opcode(ogf, ocf);
         let hci = Self::bound(dev, &[EVT_COMMAND_COMPLETE, EVT_COMMAND_STATUS], op)?;
-        let mut packet = vec![PKT_COMMAND, op as u8, (op >> 8) as u8, params.len() as u8];
-        packet.extend_from_slice(params);
-        // SAFETY: the buffer is valid for `packet.len()` bytes.
-        let written = unsafe { libc::write(hci.fd.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
-        if written < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        hci.write_command(op, params)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -236,6 +266,37 @@ fn parse_result(packet: &[u8], op: u16) -> Option<Result<Vec<u8>, u8>> {
     }
 }
 
+const STATUS_OK: u8 = 0;
+
+/// The parameters of Create Connection: the address, every ACL packet type, page scan repetition
+/// mode R1, no clock offset and role switching allowed.
+fn create_connection_params(address: [u8; 6]) -> [u8; 13] {
+    let mut params = [0u8; 13];
+    params[..6].copy_from_slice(&address);
+    params[6..8].copy_from_slice(&0xcc18u16.to_le_bytes());
+    params[8] = 0x01;
+    params[12] = 0x01;
+    params
+}
+
+/// What a Create Connection to `address` came to: the status of its Command Status when that is
+/// a failure, or the status of the Connection Complete for that address. `None` for anything else.
+fn parse_connection_result(packet: &[u8], op: u16, address: [u8; 6]) -> Option<u8> {
+    let [PKT_EVENT, event, _len, params @ ..] = packet else { return None };
+    match *event {
+        EVT_COMMAND_STATUS => {
+            let [status, _, lo, hi, ..] = params else { return None };
+            (u16::from_le_bytes([*lo, *hi]) == op && *status != 0).then_some(*status)
+        }
+        EVT_CONNECTION_COMPLETE => {
+            // status, handle (2), address (6), link type, encryption
+            let [status, _, _, a @ .., _, _] = params else { return None };
+            (a == address).then_some(*status)
+        }
+        _ => None,
+    }
+}
+
 /// A connection or authentication event the stale-key handling cares about.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -262,6 +323,31 @@ pub fn parse_event(packet: &[u8]) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_connection_pages_the_address_with_all_packet_types() {
+        let params = create_connection_params([1, 2, 3, 4, 5, 6]);
+        assert_eq!(params, [1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_connection_result_is_read_for_the_address_it_was_asked_for() {
+        let address = [1, 2, 3, 4, 5, 6];
+        let op = opcode(OGF_LINK_CONTROL, OCF_CREATE_CONNECTION);
+        let complete = |status: u8, who: [u8; 6]| {
+            let mut packet = vec![PKT_EVENT, EVT_CONNECTION_COMPLETE, 11, status, 0x0b, 0x00];
+            packet.extend_from_slice(&who);
+            packet.extend_from_slice(&[1, 0]);
+            packet
+        };
+        assert_eq!(parse_connection_result(&complete(0, address), op, address), Some(0));
+        assert_eq!(parse_connection_result(&complete(0x04, address), op, address), Some(0x04));
+        assert_eq!(parse_connection_result(&complete(0, [9; 6]), op, address), None);
+        let status = |status: u8| vec![PKT_EVENT, EVT_COMMAND_STATUS, 4, status, 1, op as u8, (op >> 8) as u8];
+        assert_eq!(parse_connection_result(&status(0x0c), op, address), Some(0x0c));
+        // A Command Status that says "pending" is not the end
+        assert_eq!(parse_connection_result(&status(0), op, address), None);
+    }
 
     #[test]
     fn class_is_three_little_endian_bytes() {
