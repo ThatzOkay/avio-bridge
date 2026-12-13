@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/ThatzOkay/avio-bridge/compare/v0.8.3...v0.8.4) - 2026-12-13
+
+### Fixed
+
+- *(bt)* pair a phone that is connectable but not discoverable
+- *(bt)* clear O_NONBLOCK on the RFCOMM links BlueZ 5 hands over
+
+### Other
+
+- Merge pull request #58 from ThatzOkay/fix/bt-pair-without-discovery
+
 ## [0.8.3](https://github.com/ThatzOkay/avio-bridge/compare/v0.8.2...v0.8.3) - 2026-12-13
 
 ### Added
