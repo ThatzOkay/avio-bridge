@@ -23,7 +23,7 @@ use zbus::{
     zvariant::{ObjectPath, OwnedFd as DbusFd, OwnedValue, Value},
 };
 
-use crate::rfcomm::Address;
+use crate::{hci::Hci, rfcomm::Address};
 
 const BLUEZ: &str = "org.bluez";
 const AGENT_PATH: &str = "/org/avio/agent";
@@ -31,6 +31,8 @@ const CAPABILITY: &str = "DisplayYesNo";
 /// The PIN given to a phone that pairs the legacy way; secure simple pairing needs none.
 const PIN: &str = "0000";
 const ADAPTER_PATH: &str = "/org/bluez/hci0";
+/// The number in [`ADAPTER_PATH`].
+const ADAPTER_INDEX: u16 = 0;
 const RETRY: Duration = Duration::from_secs(5);
 
 /// A service offered to phones.
@@ -128,6 +130,27 @@ pub fn adapter_address() -> io::Result<String> {
 /// How long [`pair`] looks for the phone before it gives up.
 const FIND_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// How long a page may take (the controller itself gives up after about five seconds).
+const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long `bluetoothd` gets to create the device once the link to it is up.
+const DEVICE_APPEARS: Duration = Duration::from_secs(3);
+
+/// Connects to the phone directly, without a search: a phone is connectable even when it is not
+/// discoverable, and `bluetoothd` creates the device for the link. True when the device exists.
+fn page(connection: &Connection, address: &str, path: &str) -> bool {
+    let Some(wire) = address_from_path(path) else { return false };
+    if let Err(e) = Hci::create_connection(ADAPTER_INDEX, wire.0, PAGE_TIMEOUT) {
+        log(&format!("paging {address}: {e}"));
+        return false;
+    }
+    let deadline = std::time::Instant::now() + DEVICE_APPEARS;
+    while device_paired(connection, path).is_none() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+    }
+    device_paired(connection, path).is_some()
+}
+
 fn device_paired(connection: &Connection, path: &str) -> Option<bool> {
     let device = Proxy::new(connection, BLUEZ, path.to_owned(), "org.freedesktop.DBus.Properties").ok()?;
     let value: OwnedValue = device.call("Get", &("org.bluez.Device1", "Paired")).ok()?;
@@ -135,8 +158,9 @@ fn device_paired(connection: &Connection, path: &str) -> Option<bool> {
 }
 
 /// Pairs the adapter with the phone at `address` and trusts it. Returns whether it was paired
-/// already. A phone `bluetoothd` has not seen yet is searched for first; the agent answers the
-/// pairing prompts. Blocks for up to [`FIND_TIMEOUT`] plus the pairing itself.
+/// already. A phone `bluetoothd` has not seen yet is paged directly, and searched for only when
+/// that fails; the agent answers the pairing prompts. Blocks for up to [`PAGE_TIMEOUT`] plus
+/// [`FIND_TIMEOUT`] plus the pairing itself.
 pub fn pair(address: &str) -> io::Result<bool> {
     let connection = connection().map_err(unavailable)?;
     let path = device_path(address);
@@ -144,6 +168,10 @@ pub fn pair(address: &str) -> io::Result<bool> {
         && paired
     {
         return Ok(true);
+    }
+
+    if device_paired(&connection, &path).is_none() {
+        page(&connection, address, &path);
     }
 
     if device_paired(&connection, &path).is_none() {
