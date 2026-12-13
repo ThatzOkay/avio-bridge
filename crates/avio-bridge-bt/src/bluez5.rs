@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     io,
-    os::fd::OwnedFd,
+    os::fd::{AsRawFd, OwnedFd},
     sync::{
         Mutex, OnceLock,
         mpsc::{Receiver, Sender, channel},
@@ -192,6 +192,22 @@ fn manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
     Proxy::new(connection, BLUEZ, "/org/bluez", "org.bluez.ProfileManager1")
 }
 
+/// Clears `O_NONBLOCK` on a descriptor. `bluetoothd` opens its sockets through GLib, which makes them
+/// non-blocking, and the flag is shared with our copy: the readers of a link expect `read` to wait.
+fn set_blocking(fd: &OwnedFd) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    // SAFETY: fcntl(F_GETFL) on a descriptor `fd` keeps open.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl(F_SETFL) on the same open descriptor, with flags it reported.
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 struct Profile {
     channel: u8,
 }
@@ -205,7 +221,11 @@ impl Profile {
         let sender = lock(subscribers()).get(&self.channel).cloned();
         match sender {
             Some(tx) => {
-                let _ = tx.send((OwnedFd::from(fd), peer));
+                let fd = OwnedFd::from(fd);
+                if let Err(e) = set_blocking(&fd) {
+                    log(&format!("could not make the link from {peer} blocking: {e}"));
+                }
+                let _ = tx.send((fd, peer));
             }
             None => log(&format!("channel {} has no listener, dropping the connection from {peer}", self.channel)),
         }
@@ -371,6 +391,8 @@ pub fn hands_free_service(channel: u8, name: &str) -> Service {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::FromRawFd;
+
     use super::*;
 
     #[test]
@@ -379,6 +401,19 @@ mod tests {
         assert_eq!(a.to_string(), "FC:5B:8C:21:AF:AE");
         assert!(address_from_path("/org/bluez/hci0").is_none());
         assert!(address_from_path("/org/bluez/hci0/dev_FC_5B").is_none());
+    }
+
+    #[test]
+    fn a_non_blocking_link_is_made_blocking() {
+        let mut ends = [0; 2];
+        // SAFETY: socketpair fills the two descriptors of the array.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0, ends.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let (a, _b) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let is_non_blocking = || unsafe { libc::fcntl(a.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK != 0;
+        assert!(is_non_blocking());
+        set_blocking(&a).unwrap();
+        assert!(!is_non_blocking());
     }
 
     #[test]
