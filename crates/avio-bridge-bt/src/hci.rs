@@ -34,6 +34,8 @@ const STATUS_ACL_EXISTS: u8 = 0x0b;
 
 const OGF_HOST_CONTROL: u16 = 0x03;
 const OCF_WRITE_CLASS_OF_DEVICE: u16 = 0x24;
+const OCF_READ_LE_HOST_SUPPORT: u16 = 0x6c;
+const OCF_WRITE_LE_HOST_SUPPORT: u16 = 0x6d;
 const OCF_READ_CLASS_OF_DEVICE: u16 = 0x23;
 
 /// Bits of `hci_dev_info.flags`.
@@ -215,6 +217,22 @@ impl Hci {
     /// Writes the adapter's class of device.
     pub fn write_class(dev: u16, class: u32) -> io::Result<()> {
         Self::command(dev, OGF_HOST_CONTROL, OCF_WRITE_CLASS_OF_DEVICE, &class_bytes(class)).map(|_| ())
+    }
+
+    /// Tells the controller the host does not do LE, so it stops claiming "LE supported" to
+    /// remote devices. Returns true when it was on and has been turned off.
+    ///
+    /// A phone that sees that claim after a Secure Connections pairing starts a second pairing
+    /// over the classic link (cross-transport key derivation, SMP on L2CAP channel 7) that this
+    /// device never answers; the phone times out and deletes the bond it just made. The head unit
+    /// only uses classic Bluetooth, so the claim is simply withdrawn.
+    pub fn disable_le_host(dev: u16) -> io::Result<bool> {
+        let rsp = Self::command(dev, OGF_HOST_CONTROL, OCF_READ_LE_HOST_SUPPORT, &[])?;
+        if rsp.first().copied().unwrap_or(0) == 0 {
+            return Ok(false);
+        }
+        Self::command(dev, OGF_HOST_CONTROL, OCF_WRITE_LE_HOST_SUPPORT, &[0, 0])?;
+        Ok(true)
     }
 
     /// A socket that sees connection, authentication and disconnection events of adapter `dev`.

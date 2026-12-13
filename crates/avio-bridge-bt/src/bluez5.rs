@@ -368,6 +368,12 @@ pub fn run() {
                 Err(e) => format!("setup: {e}"),
             },
         };
+        // bluetoothd turns it back on whenever the adapter is powered, so it is checked every round
+        match Hci::disable_le_host(0) {
+            Ok(true) => log("LE host support turned off, so the phone does not start a second pairing"),
+            Ok(false) => {}
+            Err(e) => log(&format!("LE host support: {e}")),
+        }
         // Only changes are worth a line: the round repeats every few seconds.
         if now != last {
             log(&now);
