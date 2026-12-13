@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3](https://github.com/ThatzOkay/avio-bridge/compare/v0.8.2...v0.8.3) - 2026-12-13
+
+### Added
+
+- *(android)* report phone kind and connection, take a wireless phone while idle
+
 ## [0.8.2](https://github.com/ThatzOkay/avio-bridge/compare/v0.8.1...v0.8.2) - 2026-12-12
 
 ### Fixed
