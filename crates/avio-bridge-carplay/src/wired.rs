@@ -1,4 +1,4 @@
-//! Wired CarPlay for a phone that is a USB device (iOS before 17): USBMUX and Lockdown over the phone's
+//! Wired CarPlay for a phone that is a USB device: USBMUX and Lockdown over the phone's
 //! mux interface, the CarKit service on top of them, and the iAP2 session over that service's TLS stream.
 //! [`connect`] hands the stream out as a descriptor, like the Bluetooth transport does.
 
@@ -12,7 +12,7 @@ use std::{
 };
 
 use avio_usbmux::{
-    Mux, NusbBulk,
+    CARPLAY_CONFIGURATION, Mux, NusbBulk,
     lockdown::{self, MuxStream, OwnedMuxStream, PORT, Stream},
     pair::{self, PairRecord},
     pairing,
@@ -112,13 +112,15 @@ pub struct Connection {
 pub fn connect(pair_dir: &Path, log: &dyn Fn(&str)) -> io::Result<Connection> {
     let bulk = open_phone()?;
     let ncm_interface = bulk.ncm_interface();
+    let configuration = bulk.configuration();
     let mut mux = Mux::start(bulk)?;
 
     let lockdown_id = mux.connect(PORT, Duration::from_secs(3))?;
     let version = lockdown::product_version(&mut MuxStream { mux: &mut mux, id: lockdown_id })?;
-    log(&format!("phone runs iOS {version}"));
-    if !lockdown::uses_usbmux(&version) {
-        return Err(io::Error::other(format!("iOS {version} is not driven over usbmux")));
+    log(&format!("phone runs iOS {version}, USB configuration {configuration}"));
+    // iOS 17 and later only offer CarPlay over usbmux in configuration 6 (what LIVI uses); in 5 they are not driven this way.
+    if !lockdown::uses_usbmux(&version) && configuration != CARPLAY_CONFIGURATION {
+        return Err(io::Error::other(format!("iOS {version} is not driven over usbmux in configuration {configuration}")));
     }
     let (record, service) = {
         let mut plain = MuxStream { mux: &mut mux, id: lockdown_id };
