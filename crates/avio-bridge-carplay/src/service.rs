@@ -56,8 +56,8 @@ static OUT: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
 /// An iAP2 connection from a phone that came while no session was wanted, and the phone's address.
 static HELD: Mutex<Option<(OwnedFd, String)>> = Mutex::new(None);
 static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
-/// A second handle on the wired session's stream, to end the session from [`close`].
-static WIRED: Mutex<Option<OwnedFd>> = Mutex::new(None);
+/// A second handle on the running session's link (USB or Bluetooth), to end the session from [`close`].
+static LINK: Mutex<Option<OwnedFd>> = Mutex::new(None);
 /// The phone's address on the AirPlay control connection, where its timing port lives.
 static TIMING_SOCKET: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
 static PHONE: Mutex<Option<SocketAddrV6>> = Mutex::new(None);
@@ -226,13 +226,13 @@ pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
     Ok(state())
 }
 
-/// Ends the session: drops every tunnelled connection. The Bluetooth services stay announced, so a
+/// Ends the session: shuts the phone's link and drops every tunnelled connection. The Bluetooth services stay announced, so a
 /// phone can still connect while idle.
 pub fn close() {
     WANTED.store(false, Ordering::Release);
     TIMING_RUN.fetch_add(1, Ordering::AcqRel);
-    if let Some(fd) = WIRED.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        // SAFETY: shutdown on a descriptor we own; the session and the pump see end of stream and release the USB interface.
+    if let Some(fd) = LINK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // SAFETY: shutdown on a descriptor we own; the session and the pump see end of stream and release the link.
         unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
     }
     *OUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -280,16 +280,22 @@ fn run_wired() {
         return;
     }
     set_state(CarplayState::Connected);
-    // SAFETY: dup of a descriptor we own.
-    let copy = unsafe { libc::dup(connection.fd.as_raw_fd()) };
-    if copy >= 0 {
-        // SAFETY: dup returned a new descriptor that nothing else owns.
-        *WIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(copy) });
-    }
+    keep_link(&connection.fd);
     let result = session::run(connection.fd, &acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+    LINK.lock().unwrap_or_else(|e| e.into_inner()).take();
     log(&format!("wired iAP session ended: {result:?}"));
     if WANTED.load(Ordering::Acquire) {
         set_state(CarplayState::Waiting);
+    }
+}
+
+/// Keeps a second handle on the session's link, so [`close`] can end the session.
+fn keep_link(fd: &OwnedFd) {
+    // SAFETY: dup of a descriptor we own.
+    let copy = unsafe { libc::dup(fd.as_raw_fd()) };
+    if copy >= 0 {
+        // SAFETY: dup returned a new descriptor that nothing else owns.
+        *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(copy) });
     }
 }
 
@@ -362,7 +368,9 @@ fn accept_iap(acc: &session::Accessory) {
 fn run_iap(acc: &session::Accessory, fd: OwnedFd, peer: &str) {
     log(&format!("iAP connection from {peer}"));
     set_state(CarplayState::Connected);
+    keep_link(&fd);
     let result = session::run(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+    LINK.lock().unwrap_or_else(|e| e.into_inner()).take();
     log(&format!("iAP session ended: {result:?}"));
     if WANTED.load(Ordering::Acquire) {
         set_state(CarplayState::Waiting);
