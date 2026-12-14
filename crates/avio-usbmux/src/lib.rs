@@ -10,5 +10,5 @@ pub mod pairing;
 mod mux;
 pub mod tls;
 
-pub use device::{APPLE_VENDOR, IPHONE_PRODUCT, NCM_CONFIGURATION, NusbBulk, phone_present};
+pub use device::{APPLE_VENDOR, CARPLAY_CONFIGURATION, IPHONE_PRODUCT, NCM_CONFIGURATION, NusbBulk, phone_present};
 pub use mux::{Bulk, ConnectionId, Mux};
