@@ -26,7 +26,7 @@ use std::{
 };
 
 use avio_bridge_core::{Res, find_device, open_host_link};
-use avio_link_proto::commands::android::{
+use avio_link_proto::commands::status::{
     PhoneInfo, PhoneKind, PhoneState, PhoneTransport, note_armed, session_wanted, set_phone_info, set_session_wanted, take_reset_request,
 };
 use nusb::{

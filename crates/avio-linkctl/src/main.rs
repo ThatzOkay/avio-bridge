@@ -5,7 +5,9 @@
 //! `pair`      give an unpaired dongle the key (a fresh one is generated if the file is missing)
 //! `unpair`    make the dongle forget the key, so it can be paired again
 //! System:     `kernel`, `firmware`, `build`, `uptime`, `reboot`
-//! Android:    `phone` (state of the phone side), `reset` (fresh session),
+//! Phone:      `phone` (state, kind and connection of the phone, Android or iPhone), `watch`
+//!             (the same, printed again on every change until interrupted)
+//! Android:    `reset` (fresh session),
 //!             `data` (opens a session, sends an Android Auto version request through the
 //!             tunnel and prints what the phone answers)
 //! CarPlay:    `carplay` (starts a wireless session and prints the phone's connections and what
@@ -26,7 +28,8 @@ use std::{io::ErrorKind, time::Duration};
 use avio_link_proto::{
     auth::Key,
     client::{Connection, Init},
-    commands::android::{self, AndroidCommand, PhoneState},
+    commands::android::{self, AndroidCommand},
+    commands::status::PhoneInfo,
     commands::mfi::{self, MfiCommand},
     commands::system::{self, SystemCommand},
 };
@@ -64,7 +67,7 @@ fn main() {
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
-        "data" | "carplay" | "unpair" | "update-bridge" => (0, 0),
+        "data" | "carplay" | "watch" | "unpair" | "update-bridge" => (0, 0),
         "mfi-cert" => (mfi::COMMAND_TYPE, MfiCommand::Certificate as u8),
         "mfi-sign" => (mfi::COMMAND_TYPE, MfiCommand::Sign as u8),
         _ => usage(),
@@ -124,6 +127,9 @@ fn main() {
     if command == "data" {
         return tunnel::data(dongle);
     }
+    if command == "watch" {
+        return watch(dongle);
+    }
     if command == "carplay" {
         return carplay::carplay(dongle);
     }
@@ -141,9 +147,30 @@ fn main() {
             Err(_) => println!("unexpected payload {:02x?}", &reply.payload[..]),
         },
         "reboot" => println!("rebooting"),
-        "phone" => println!("{:?}", reply.payload.first().copied().map_or(PhoneState::None, PhoneState::from_u8)),
+        "phone" => print_phone(PhoneInfo::decode(&reply.payload)),
         "reset" => println!("ok"),
         "mfi-cert" | "mfi-sign" => println!("{}", to_hex(&reply.payload)),
         _ => println!("{}", String::from_utf8_lossy(&reply.payload)),
+    }
+}
+
+fn print_phone(info: PhoneInfo) {
+    println!("{:?}, {:?}, {:?}", info.state, info.kind, info.transport);
+}
+
+/// Prints the phone info now and on every change, on a connection of its own.
+fn watch(mut dongle: Connection) {
+    let mut info = dongle.watch_phone_info().unwrap_or_else(|e| fail("watch", e));
+    print_phone(info);
+    loop {
+        match dongle.next_phone_info() {
+            Ok(next) if next != info => {
+                info = next;
+                print_phone(info);
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => fail("watch", e),
+        }
     }
 }

@@ -2,15 +2,20 @@
 //! run in the same process (`avio-bridge`), so the state they share is in memory: the relay
 //! publishes the phone state and takes reset requests.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-
-use crate::{auth::TAG_LEN, service::ServiceType, shared::MAX_PAYLOAD_SIZE};
+use crate::{
+    auth::TAG_LEN,
+    commands::status::{phone_info, request_reset},
+    service::ServiceType,
+    shared::MAX_PAYLOAD_SIZE,
+};
 
 pub const COMMAND_TYPE: u8 = ServiceType::AndroidAuto as u8;
 
 #[repr(u8)]
 pub enum AndroidCommand {
-    /// Answers one byte, a [`PhoneState`].
+    /// Answers a [`PhoneInfo`](crate::commands::status::PhoneInfo): the state, the kind of phone and
+    /// how it is connected, from whichever relay (Android Auto or CarPlay) has a phone. A client
+    /// that reads only the first byte gets the [`PhoneState`](crate::commands::status::PhoneState).
     PhoneState = 0x01,
     /// Resets the phone side for a fresh session; answers an empty payload.
     ResetSession = 0x02,
@@ -19,7 +24,7 @@ pub enum AndroidCommand {
     /// Only accepted on an authenticated connection (see [`crate::auth`]).
     Data = 0x03,
     /// Starts an Android Auto session: resets the phone, waits until the relay has armed a
-    /// fresh one and starts forwarding. Answers one byte, the [`PhoneState`] (`None` when no
+    /// fresh one and starts forwarding. Answers one byte, the [`PhoneState`](crate::commands::status::PhoneState) (`None` when no
     /// phone showed up in time, `Armed` when the session is ready). Takes up to
     /// [`OPEN_TIMEOUT`], so the client needs a longer read timeout for it. `Data` frames are
     /// dropped until it has been answered.
@@ -33,7 +38,7 @@ pub enum AndroidCommand {
     /// empty payload when it has no usable Bluetooth stack. This is the car address a phone
     /// should be told about in the service discovery response.
     BluetoothAddress = 0x06,
-    /// Subscribes the connection to phone state changes. Answers the current [`PhoneState`] (one
+    /// Subscribes the connection to phone state changes. Answers the current [`PhoneState`](crate::commands::status::PhoneState) (one
     /// byte), then sends an unrequested frame of the same command with the new state byte
     /// whenever it changes, so a client need not poll. Use a connection of its own.
     PhoneEvents = 0x07,
@@ -111,145 +116,9 @@ impl TryFrom<u8> for AndroidCommand {
     }
 }
 
-/// State of the phone side as seen by the relay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PhoneState {
-    #[default]
-    None = 0,
-    Armed = 1,
-    Live = 2,
-    /// A device that may be a phone sits on the host port, but no session wants it: it is left
-    /// alone (not even opened) until Avio asks for one. A phone on USB is not verified to be an
-    /// Android one; a wireless phone has connected over Bluetooth and waits for a session.
-    Attached = 3,
-}
-
-impl PhoneState {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Armed,
-            2 => Self::Live,
-            3 => Self::Attached,
-            _ => Self::None,
-        }
-    }
-}
-
-/// What kind of phone it is, as far as the dongle can tell before a session is open.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PhoneKind {
-    /// Not known: no phone, or a dongle that does not say.
-    #[default]
-    Unknown = 0,
-    Android = 1,
-    IPhone = 2,
-}
-
-impl PhoneKind {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Android,
-            2 => Self::IPhone,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// How the phone reaches the dongle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PhoneTransport {
-    #[default]
-    Unknown = 0,
-    /// Plugged into the dongle's USB host port.
-    Usb = 1,
-    /// Over Bluetooth and Wi-Fi.
-    Wireless = 2,
-}
-
-impl PhoneTransport {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Usb,
-            2 => Self::Wireless,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// The phone side as the dongle reports it: the [`PhoneState`], and for a phone that is there,
-/// what kind it is and how it is connected. On the wire (`PhoneEvents`) it is three bytes in this
-/// order; the state alone, one byte, is what older dongles send, and the rest then reads as unknown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PhoneInfo {
-    pub state: PhoneState,
-    pub kind: PhoneKind,
-    pub transport: PhoneTransport,
-}
-
-impl PhoneInfo {
-    pub fn encode(self) -> [u8; 3] {
-        [self.state as u8, self.kind as u8, self.transport as u8]
-    }
-
-    pub fn decode(payload: &[u8]) -> Self {
-        let byte = |i: usize| payload.get(i).copied().unwrap_or(0);
-        Self {
-            state: PhoneState::from_u8(byte(0)),
-            kind: PhoneKind::from_u8(byte(1)),
-            transport: PhoneTransport::from_u8(byte(2)),
-        }
-    }
-
-    fn pack(self) -> u32 {
-        u32::from_le_bytes([self.state as u8, self.kind as u8, self.transport as u8, 0])
-    }
-
-    fn unpack(v: u32) -> Self {
-        let b = v.to_le_bytes();
-        Self::decode(&b[..3])
-    }
-}
-
-// The three parts in one word, so a reader never sees half of an update
-static PHONE_INFO: AtomicU32 = AtomicU32::new(0);
-static RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
-static ARMED: AtomicU64 = AtomicU64::new(0);
-static SESSION_WANTED: AtomicBool = AtomicBool::new(false);
-
-/// What the relay last published; the default (no phone) while it is not running.
-pub fn phone_info() -> PhoneInfo {
-    PhoneInfo::unpack(PHONE_INFO.load(Ordering::Relaxed))
-}
-
-/// Published by the relay.
-pub fn set_phone_info(info: PhoneInfo) {
-    PHONE_INFO.store(info.pack(), Ordering::Relaxed);
-}
-
-/// The state the relay last published; `None` while it is not running.
-pub fn phone_state() -> PhoneState {
-    phone_info().state
-}
-
-/// Published by the relay, without saying what kind of phone or how it is connected.
-pub fn set_phone_state(state: PhoneState) {
-    set_phone_info(PhoneInfo { state, ..PhoneInfo::default() });
-}
-
-/// Asks the relay for a fresh session: it resets and re-arms the phone side. Called when the
-/// host starts or ends a session.
-pub fn request_reset() {
-    RESET_REQUESTED.store(true, Ordering::Release);
-}
-
-/// For the relay: true once per request.
-pub fn take_reset_request() -> bool {
-    RESET_REQUESTED.swap(false, Ordering::Acquire)
-}
-
 pub fn run_command(cmd: AndroidCommand) -> Option<Vec<u8>> {
     match cmd {
-        AndroidCommand::PhoneState => Some(vec![phone_state() as u8]),
+        AndroidCommand::PhoneState => Some(phone_info().encode().to_vec()),
         AndroidCommand::ResetSession => {
             request_reset();
             Some(Vec::new())
@@ -263,55 +132,9 @@ pub fn run_command(cmd: AndroidCommand) -> Option<Vec<u8>> {
     }
 }
 
-/// True while a reset request has not been picked up by the relay yet.
-pub fn reset_pending() -> bool {
-    RESET_REQUESTED.load(Ordering::Acquire)
-}
-
-/// Called by the relay each time it has armed a fresh phone session.
-pub fn note_armed() {
-    ARMED.fetch_add(1, Ordering::Release);
-}
-
-/// How many sessions the relay has armed so far; a larger value than before means a fresh one.
-pub fn armed_count() -> u64 {
-    ARMED.load(Ordering::Acquire)
-}
-
-/// Set while an Android Auto session is open: the relay arms a phone only then, so an idle
-/// dongle leaves the phone alone (a phone that is switched to accessory mode and gets no
-/// version request drops out again, which shows as a connect/disconnect loop).
-pub fn set_session_wanted(wanted: bool) {
-    SESSION_WANTED.store(wanted, Ordering::Release);
-}
-
-pub fn session_wanted() -> bool {
-    SESSION_WANTED.load(Ordering::Acquire)
-}
-
 #[cfg(test)]
-mod pair_tests {
+mod tests {
     use super::*;
-
-    #[test]
-    fn phone_info_round_trips() {
-        let info = PhoneInfo { state: PhoneState::Attached, kind: PhoneKind::Android, transport: PhoneTransport::Wireless };
-        assert_eq!(info.encode(), [3, 1, 2]);
-        assert_eq!(PhoneInfo::decode(&info.encode()), info);
-    }
-
-    #[test]
-    fn an_older_dongle_sends_only_the_state() {
-        let info = PhoneInfo::decode(&[3]);
-        assert_eq!(info, PhoneInfo { state: PhoneState::Attached, ..PhoneInfo::default() });
-        assert_eq!(PhoneInfo::decode(&[]), PhoneInfo::default());
-    }
-
-    #[test]
-    fn unknown_values_read_as_unknown() {
-        let info = PhoneInfo::decode(&[9, 9, 9, 9]);
-        assert_eq!(info, PhoneInfo::default());
-    }
 
     #[test]
     fn pair_request_round_trips() {

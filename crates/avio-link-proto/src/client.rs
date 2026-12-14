@@ -24,8 +24,9 @@ use crate::{
     Message, decode, encode,
     auth::{AuthError, Key, SEC_NONE, Session, random_nonce},
     commands::{
-        android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT, PhoneInfo, PhoneState},
+        android::{self, AndroidCommand, MAX_DATA, OPEN_TIMEOUT},
         carplay::{self, CarplayCommand, CarplayState, Stream, StreamKind},
+        status::{PhoneInfo, PhoneState},
         system::{
             COMMAND_TYPE, SystemCommand,
             update::{self, COMMIT_TIMEOUT, MAX_CHUNK, MAX_IMAGE, Status},
