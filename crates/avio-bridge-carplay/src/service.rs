@@ -3,8 +3,8 @@
 //! tunnels every connection the phone then makes to the AirPlay port as `Stream` frames.
 //!
 //! Frames for Avio go out through the channel given to [`open`]; frames from Avio come in
-//! through [`from_avio`]. The listeners are started once and stay; they drop what connects
-//! while no session is wanted.
+//! through [`from_avio`]. The listeners are started once and stay. A phone that connects over
+//! Bluetooth while no session is wanted is held (and reported as attached) until one is.
 
 use std::{
     collections::HashMap,
@@ -20,7 +20,10 @@ use std::{
 
 use avio_bridge_bt::{rfcomm::Listener, sdp};
 use carplay_airplay::{setup, timing::TimingClock};
-use avio_link_proto::commands::carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind};
+use avio_link_proto::commands::{
+    carplay::{CarplayState, MAX_STREAM_DATA, Stream, StreamKind},
+    status::{PhoneInfo, PhoneKind, PhoneSource, PhoneState, PhoneTransport, set_phone_info_from},
+};
 use tokio::sync::mpsc::Sender;
 
 use crate::{accessory, mfi::ChipAuth, session, wired};
@@ -44,10 +47,14 @@ const AUDIO_CONTROL_PORTS: [u16; 3] = [setup::AUDIO_CONTROL_BASE, setup::AUDIO_C
 const PAIR_DIR: &str = "/etc/avio-link/pair";
 
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// Whether the session in progress runs over the USB cable rather than Bluetooth.
+static WIRED_SESSION: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU8 = AtomicU8::new(CarplayState::Idle as u8);
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 static START: Once = Once::new();
 static OUT: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
+/// An iAP2 connection from a phone that came while no session was wanted, and the phone's address.
+static HELD: Mutex<Option<(OwnedFd, String)>> = Mutex::new(None);
 static RECORDS: Mutex<Vec<sdp::Registration>> = Mutex::new(Vec::new());
 /// A second handle on the wired session's stream, to end the session from [`close`].
 static WIRED: Mutex<Option<OwnedFd>> = Mutex::new(None);
@@ -69,10 +76,121 @@ pub fn state() -> CarplayState {
 
 fn set_state(state: CarplayState) {
     STATE.store(state as u8, Ordering::Release);
+    publish_phone(state);
 }
 
+/// How often an idle relay looks for an iPhone on the USB bus.
+const ATTACH_SCAN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the last scan found an iPhone on the USB bus.
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// Starts looking for an iPhone while no session is wanted, so the phone status can say one is
+/// attached: on the USB bus (only listed, the phone is left alone until a session wants it), and
+/// over Bluetooth, where the services are announced from the start so a phone can connect.
+pub fn start_scan() {
+    static SCAN: Once = Once::new();
+    SCAN.call_once(|| {
+        thread::spawn(|| {
+            let mut announced = false;
+            let mut failed = false;
+            loop {
+                if !announced {
+                    match ensure_started().and_then(|_| announce()) {
+                        Ok(()) => announced = true,
+                        Err(e) if !failed => {
+                            failed = true;
+                            log(&format!("bluetooth services not announced yet: {e}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                drop_dead_held();
+                let present = avio_usbmux::phone_present();
+                if ATTACHED.swap(present, Ordering::AcqRel) != present {
+                    publish_phone(state());
+                }
+                thread::sleep(ATTACH_SCAN);
+            }
+        });
+    });
+}
+
+fn take_held() -> Option<(OwnedFd, String)> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn held_present() -> bool {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Lets go of a held connection the phone has closed.
+fn drop_dead_held() {
+    let dead = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(fd, _)| {
+        let mut byte = 0u8;
+        // SAFETY: a one byte peek into a local buffer on a descriptor we own.
+        let n = unsafe { libc::recv(fd.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        n == 0 || (n < 0 && !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
+    });
+    if dead && take_held().is_some() {
+        log("the held phone went away");
+        publish_phone(state());
+    }
+}
+
+/// Discovers the accessory and starts the listeners, the first time.
+fn ensure_started() -> std::io::Result<session::Accessory> {
+    let acc = accessory::discover(NAME)?;
+    START.call_once(|| start_listeners(acc.clone()));
+    Ok(acc)
+}
+
+/// Announces the Bluetooth services, unless they are announced already.
+fn announce() -> std::io::Result<()> {
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !records.is_empty() {
+        return Ok(());
+    }
+    for (uuid, channel, name) in [(IAP_UUID, IAP_CHANNEL, "Wireless iAP"), (CARPLAY_UUID, CARPLAY_CHANNEL, "Wireless CarPlay")] {
+        let uuid = sdp::parse_uuid(uuid).expect("constant uuid");
+        records.push(sdp::register(&sdp::Record { uuid, channel, name })?);
+    }
+    Ok(())
+}
+
+/// Tells the phone status what this relay sees: an iPhone on the cable or connected over Bluetooth
+/// while idle, otherwise a phone only once its iAP2 session is up.
+fn publish_phone(state: CarplayState) {
+    if state == CarplayState::Idle {
+        let transport = if held_present() {
+            Some(PhoneTransport::Wireless)
+        } else {
+            ATTACHED.load(Ordering::Acquire).then_some(PhoneTransport::Usb)
+        };
+        if let Some(transport) = transport {
+            let info = PhoneInfo { state: PhoneState::Attached, kind: PhoneKind::IPhone, transport };
+            return set_phone_info_from(PhoneSource::CarPlay, info);
+        }
+    }
+    let state = match state {
+        CarplayState::Idle | CarplayState::Waiting => PhoneState::None,
+        CarplayState::Connected => PhoneState::Armed,
+        CarplayState::Started => PhoneState::Live,
+    };
+    let info = if state == PhoneState::None {
+        PhoneInfo::default()
+    } else {
+        let transport = if WIRED_SESSION.load(Ordering::Acquire) { PhoneTransport::Usb } else { PhoneTransport::Wireless };
+        PhoneInfo { state, kind: PhoneKind::IPhone, transport }
+    };
+    set_phone_info_from(PhoneSource::CarPlay, info);
+}
+
+/// Logs a line, stamped with the seconds since the first one, to show where the time goes.
 fn log(line: &str) {
-    eprintln!("carplay: {line}");
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    eprintln!("carplay: [{:>4}.{:03}] {line}", elapsed.as_secs(), elapsed.subsec_millis());
 }
 
 fn streams<T>(op: impl FnOnce(&mut HashMap<u16, TcpStream>) -> T) -> T {
@@ -89,30 +207,30 @@ fn to_avio(stream: &Stream) -> bool {
 /// go to `out`. Answers the state.
 pub fn open(out: Sender<Vec<u8>>) -> std::io::Result<CarplayState> {
     close();
-    let acc = accessory::discover(NAME)?;
-    START.call_once(|| start_listeners(acc.clone()));
+    let acc = ensure_started()?;
     *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
     WANTED.store(true, Ordering::Release);
     set_state(CarplayState::Waiting);
     // A phone on the USB cable is driven over it; otherwise the Bluetooth services are announced.
-    if avio_usbmux::phone_present() {
+    let wired = avio_usbmux::phone_present();
+    WIRED_SESSION.store(wired, Ordering::Release);
+    if wired {
         thread::spawn(run_wired);
         return Ok(state());
     }
-    let mut records = Vec::new();
-    for (uuid, channel, name) in [(IAP_UUID, IAP_CHANNEL, "Wireless iAP"), (CARPLAY_UUID, CARPLAY_CHANNEL, "Wireless CarPlay")] {
-        let uuid = sdp::parse_uuid(uuid).expect("constant uuid");
-        records.push(sdp::register(&sdp::Record { uuid, channel, name })?);
+    announce()?;
+    // A phone that connected while idle is taken into this session
+    if let Some((fd, peer)) = take_held() {
+        thread::spawn(move || run_iap(&acc, fd, &peer));
     }
-    *RECORDS.lock().unwrap_or_else(|e| e.into_inner()) = records;
     Ok(state())
 }
 
-/// Ends the session: drops the Bluetooth records and every tunnelled connection.
+/// Ends the session: drops every tunnelled connection. The Bluetooth services stay announced, so a
+/// phone can still connect while idle.
 pub fn close() {
     WANTED.store(false, Ordering::Release);
     TIMING_RUN.fetch_add(1, Ordering::AcqRel);
-    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(fd) = WIRED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         // SAFETY: shutdown on a descriptor we own; the session and the pump see end of stream and release the USB interface.
         unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
@@ -149,11 +267,14 @@ fn run_wired() {
     let dir = std::env::var("AVIO_PAIR_DIR").unwrap_or_else(|_| PAIR_DIR.into());
     let connection = match wired::connect(std::path::Path::new(&dir), &log) {
         Ok(c) => c,
-        Err(e) => return log(&format!("wired connection: {e}")),
+        Err(e) => return abort_wired(&format!("wired connection: {e}")),
     };
     let acc = match accessory::discover_wired(NAME, connection.ncm_interface) {
         Ok(a) => a,
-        Err(e) => return log(&format!("wired accessory: {e}")),
+        Err(e) => {
+            drop(connection);
+            return abort_wired(&format!("wired accessory: {e}"));
+        }
     };
     if !WANTED.load(Ordering::Acquire) {
         return;
@@ -169,6 +290,27 @@ fn run_wired() {
     log(&format!("wired iAP session ended: {result:?}"));
     if WANTED.load(Ordering::Acquire) {
         set_state(CarplayState::Waiting);
+    }
+}
+
+/// A wired session that could not start: logs why and falls back to Bluetooth at once, so the phone
+/// can still connect wirelessly. Ends the session only when that is not possible either.
+fn abort_wired(reason: &str) {
+    log(&format!("{reason}, falling back to Bluetooth"));
+    if !WANTED.load(Ordering::Acquire) {
+        return;
+    }
+    WIRED_SESSION.store(false, Ordering::Release);
+    let acc = match ensure_started().and_then(|acc| announce().map(|()| acc)) {
+        Ok(acc) => acc,
+        Err(e) => {
+            log(&format!("no Bluetooth either: {e}"));
+            return close();
+        }
+    };
+    // A phone that connected over Bluetooth in the meantime is taken into the session
+    if let Some((fd, peer)) = take_held() {
+        run_iap(&acc, fd, &peer);
     }
 }
 
@@ -196,16 +338,34 @@ fn accept_iap(acc: &session::Accessory) {
         Err(e) => return log(&format!("iAP channel {IAP_CHANNEL}: {e}")),
     };
     while let Ok((fd, peer)) = listener.accept() {
-        if !WANTED.load(Ordering::Acquire) {
+        let peer = peer.to_string();
+        if WANTED.load(Ordering::Acquire) {
+            // A wired session has its phone already
+            if !WIRED_SESSION.load(Ordering::Acquire) {
+                run_iap(acc, fd, &peer);
+            }
             continue;
         }
-        log(&format!("iAP connection from {peer}"));
-        set_state(CarplayState::Connected);
-        let result = session::run(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
-        log(&format!("iAP session ended: {result:?}"));
-        if WANTED.load(Ordering::Acquire) {
-            set_state(CarplayState::Waiting);
+        log(&format!("iAP connection from {peer} while idle: holding it"));
+        *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, peer));
+        publish_phone(state());
+        // A session may have been wanted in the meantime
+        if WANTED.load(Ordering::Acquire) && !WIRED_SESSION.load(Ordering::Acquire) {
+            if let Some((fd, peer)) = take_held() {
+                run_iap(acc, fd, &peer);
+            }
         }
+    }
+}
+
+/// One wireless session over an iAP2 connection, until the phone goes away or it fails.
+fn run_iap(acc: &session::Accessory, fd: OwnedFd, peer: &str) {
+    log(&format!("iAP connection from {peer}"));
+    set_state(CarplayState::Connected);
+    let result = session::run(fd, acc, &mut ChipAuth, &log, &|| set_state(CarplayState::Started));
+    log(&format!("iAP session ended: {result:?}"));
+    if WANTED.load(Ordering::Acquire) {
+        set_state(CarplayState::Waiting);
     }
 }
 

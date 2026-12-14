@@ -44,6 +44,7 @@ async fn main() {
     let key_file = std::env::var("AVIO_KEY_FILE").unwrap_or_else(|_| "/etc/avio-link/key".into());
     // Interface the control channel is restricted to; found from the routing table when unset.
     let interface = std::env::var("AVIO_CONTROL_IFACE").ok();
+    avio_bridge_carplay::service::start_scan();
     let tcp_server = avio_link_tcp::new_tcp_server("10.10.10.1:42069", key_file, interface.as_deref())
         .await
         .and_then(|server| server.with_phone_link(phone_link))
