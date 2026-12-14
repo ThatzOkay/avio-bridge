@@ -128,7 +128,7 @@ fn main() {
         return tunnel::data(dongle);
     }
     if command == "watch" {
-        return watch(dongle);
+        return watch(dongle, &addr, &key);
     }
     if command == "carplay" {
         return carplay::carplay(dongle);
@@ -158,19 +158,43 @@ fn print_phone(info: PhoneInfo) {
     println!("{:?}, {:?}, {:?}", info.state, info.kind, info.transport);
 }
 
-/// Prints the phone info now and on every change, on a connection of its own.
-fn watch(mut dongle: Connection) {
-    let mut info = dongle.watch_phone_info().unwrap_or_else(|e| fail("watch", e));
-    print_phone(info);
+/// Prints the phone info now and on every change, on a connection of its own. When the connection
+/// drops (the bridge restarts, the cable is replugged) it connects again and goes on.
+fn watch(mut dongle: Connection, addr: &str, key: &Key) {
+    let mut shown = None;
+    loop {
+        let error = watch_connection(&mut dongle, &mut shown);
+        eprintln!("watch: {error}, reconnecting");
+        dongle = loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let connected = Connection::connect(addr).and_then(|mut c| match c.init(key)? {
+                Init::Authenticated => Ok(c),
+                Init::Unpaired => Err(std::io::Error::other("the dongle is not paired")),
+            });
+            if let Ok(c) = connected {
+                break c;
+            }
+        };
+    }
+}
+
+/// Prints the changes until the connection fails, and returns the error.
+fn watch_connection(dongle: &mut Connection, shown: &mut Option<PhoneInfo>) -> std::io::Error {
+    let mut show = |info: PhoneInfo| {
+        if *shown != Some(info) {
+            *shown = Some(info);
+            print_phone(info);
+        }
+    };
+    match dongle.watch_phone_info() {
+        Ok(info) => show(info),
+        Err(e) => return e,
+    }
     loop {
         match dongle.next_phone_info() {
-            Ok(next) if next != info => {
-                info = next;
-                print_phone(info);
-            }
-            Ok(_) => {}
+            Ok(info) => show(info),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => fail("watch", e),
+            Err(e) => return e,
         }
     }
 }
