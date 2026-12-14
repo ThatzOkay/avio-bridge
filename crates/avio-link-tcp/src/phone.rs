@@ -2,8 +2,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use avio_link_proto::commands::android::{
-    MAX_DATA, OPEN_TIMEOUT, armed_count, request_reset, reset_pending, set_session_wanted,
+use avio_link_proto::commands::{
+    android::{MAX_DATA, OPEN_TIMEOUT},
+    status::{armed_count, request_reset, reset_pending, set_session_wanted},
 };
 use tokio::{
     io::AsyncReadExt,

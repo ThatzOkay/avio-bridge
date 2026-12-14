@@ -12,10 +12,9 @@ use avio_link_proto::{
     Message, encode,
     auth::{Key, SEC_NONE, Session},
     commands::{
-        android::{
-            AndroidCommand, COMMAND_TYPE as ANDROID, PhoneInfo, PhoneState, phone_info, request_reset, session_wanted, set_session_wanted,
-        },
+        android::{AndroidCommand, COMMAND_TYPE as ANDROID},
         carplay::{COMMAND_TYPE as CARPLAY, CarplayCommand, CarplayState},
+        status::{PhoneInfo, PhoneState, phone_info, request_reset, session_wanted, set_session_wanted},
     },
     shared::PROTO_VERSION,
 };

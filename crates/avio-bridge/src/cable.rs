@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use avio_link_proto::commands::android::request_reset;
+use avio_link_proto::commands::status::request_reset;
 
 const POLL: Duration = Duration::from_secs(1);
 

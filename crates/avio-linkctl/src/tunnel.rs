@@ -2,7 +2,7 @@
 
 use std::{io::{Read, Write}, process::exit, time::Duration};
 
-use avio_link_proto::{client::Connection, commands::android::PhoneState};
+use avio_link_proto::{client::Connection, commands::status::PhoneState};
 
 use crate::util::fail;
 

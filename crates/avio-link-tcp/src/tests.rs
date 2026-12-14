@@ -9,7 +9,7 @@ use std::{
 use avio_link_proto::{
     auth::Key,
     client::{Connection, Init},
-    commands::android::{PhoneState, reset_pending},
+    commands::status::{PhoneState, reset_pending},
 };
 
 use crate::{
@@ -161,9 +161,9 @@ async fn tunnels_android_bytes_both_ways() {
             while !reset_pending() {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            avio_link_proto::commands::android::take_reset_request();
+            avio_link_proto::commands::status::take_reset_request();
             std::thread::sleep(Duration::from_millis(100));
-            avio_link_proto::commands::android::note_armed();
+            avio_link_proto::commands::status::note_armed();
         });
         assert_eq!(c.open_android().unwrap(), PhoneState::Armed);
         relay_sim.join().unwrap();
@@ -191,7 +191,7 @@ static PHONE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tells_a_subscriber_when_the_phone_state_changes() {
-    use avio_link_proto::commands::android::{phone_state, set_phone_state};
+    use avio_link_proto::commands::status::{phone_state, set_phone_state};
 
     let file = key_file("phone-events");
     let key = Key::generate().unwrap();
@@ -222,7 +222,7 @@ async fn tells_a_subscriber_when_the_phone_state_changes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_event_says_what_kind_of_phone_and_how_it_is_connected() {
-    use avio_link_proto::commands::android::{PhoneInfo, PhoneKind, PhoneTransport, set_phone_info};
+    use avio_link_proto::commands::status::{PhoneInfo, PhoneKind, PhoneTransport, set_phone_info};
 
     let file = key_file("phone-events-info");
     let key = Key::generate().unwrap();
