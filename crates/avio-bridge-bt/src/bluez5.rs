@@ -176,7 +176,18 @@ pub fn pair(address: &str) -> io::Result<bool> {
 
     if device_paired(&connection, &path).is_none() {
         let adapter = Proxy::new(&connection, BLUEZ, ADAPTER_PATH, "org.bluez.Adapter1").map_err(unavailable)?;
-        let started = adapter.call::<_, _, ()>("StartDiscovery", &()).is_ok();
+        // A phone is found by classic inquiry: leave LE scanning out so the whole search goes to it
+        let filter = HashMap::from([("Transport", Value::from("bredr"))]);
+        if let Err(e) = adapter.call::<_, _, ()>("SetDiscoveryFilter", &(filter,)) {
+            log(&format!("discovery filter: {e}"));
+        }
+        let started = match adapter.call::<_, _, ()>("StartDiscovery", &()) {
+            Ok(()) => true,
+            Err(e) => {
+                log(&format!("start discovery: {e}"));
+                false
+            }
+        };
         let deadline = std::time::Instant::now() + FIND_TIMEOUT;
         while device_paired(&connection, &path).is_none() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(500));
