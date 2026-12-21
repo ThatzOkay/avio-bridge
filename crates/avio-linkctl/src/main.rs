@@ -65,6 +65,7 @@ fn main() {
         "build" => (system::COMMAND_TYPE, SystemCommand::BuildInfo as u8),
         "uptime" => (system::COMMAND_TYPE, SystemCommand::Uptime as u8),
         "reboot" => (system::COMMAND_TYPE, SystemCommand::Reboot as u8),
+        "disconnect" => (system::COMMAND_TYPE, SystemCommand::DisconnectPhones as u8),
         "phone" => (android::COMMAND_TYPE, AndroidCommand::PhoneState as u8),
         "reset" => (android::COMMAND_TYPE, AndroidCommand::ResetSession as u8),
         "data" | "carplay" | "watch" | "unpair" | "update-bridge" => (0, 0),

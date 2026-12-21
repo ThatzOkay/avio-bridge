@@ -287,6 +287,13 @@ pub struct StreamFrame {
 }
 
 impl Connection {
+    /// Has the dongle drop the Bluetooth link of every phone; returns how many it dropped. A
+    /// dongle that does not know the command does not answer, so this times out there.
+    pub fn disconnect_phones(&mut self) -> io::Result<u8> {
+        let answer = self.request(COMMAND_TYPE, SystemCommand::DisconnectPhones as u8, &[])?;
+        Ok(answer.payload.first().copied().unwrap_or(0))
+    }
+
     /// Starts a wireless CarPlay session: the dongle begins to accept the phone. Returns the
     /// state it is in; the phone's connections then arrive through [`recv_stream`](Self::recv_stream).
     pub fn open_carplay(&mut self) -> io::Result<CarplayState> {
