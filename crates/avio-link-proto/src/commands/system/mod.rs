@@ -26,6 +26,10 @@ pub enum SystemCommand {
     /// successful commit the bridge exits and `supervise` starts the new one, so the connection
     /// drops.
     BridgeUpdate  = 0x09,
+    /// Drops the Bluetooth link of every phone connected to the dongle, so a head unit that is
+    /// quitting leaves no phone half connected; answers one byte, the number of links dropped.
+    /// A phone that reconnects by itself (most Android phones) does so afterwards.
+    DisconnectPhones = 0x0A,
 }
 
 impl TryFrom<u8> for SystemCommand {
@@ -42,6 +46,7 @@ impl TryFrom<u8> for SystemCommand {
             0x07 => Ok(Self::BuildInfo),
             0x08 => Ok(Self::Unpair),
             0x09 => Ok(Self::BridgeUpdate),
+            0x0A => Ok(Self::DisconnectPhones),
             _ => Err(()),
         }
     }
@@ -80,6 +85,31 @@ fn build_info(file: &[u8], running: &str, commit: &str) -> Vec<u8> {
     out.trim_end().as_bytes().to_vec()
 }
 
+/// The addresses of the open links in the output of `hcitool con` (`> ACL AA:BB:CC:DD:EE:FF handle ...`).
+fn acl_addresses(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.find(|word| *word == "ACL")?;
+            let address = words.next()?;
+            let valid = address.len() == 17 && address.split(':').count() == 6 && address.split(':').all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()));
+            valid.then(|| address.to_owned())
+        })
+        .collect()
+}
+
+/// Drops every open Bluetooth link with `hcitool`, which both BlueZ stacks come with. Returns how
+/// many were dropped.
+fn disconnect_phones() -> u8 {
+    let Ok(output) = std::process::Command::new("hcitool").arg("con").output() else { return 0 };
+    let links = acl_addresses(&String::from_utf8_lossy(&output.stdout));
+    let dropped = links
+        .iter()
+        .filter(|address| std::process::Command::new("hcitool").args(["dc", address]).status().is_ok_and(|status| status.success()))
+        .count();
+    u8::try_from(dropped).unwrap_or(u8::MAX)
+}
+
 pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
     match cmd {
         SystemCommand::KernelVersion => {
@@ -95,6 +125,7 @@ pub fn run_command(cmd: SystemCommand, payload: &[u8]) -> Option<Vec<u8>> {
             Some(uptime_s.to_le_bytes().to_vec())
         }
         SystemCommand::BridgeUpdate => Some(update::run(payload)),
+        SystemCommand::DisconnectPhones => Some(vec![disconnect_phones()]),
         SystemCommand::Init | SystemCommand::Pair | SystemCommand::Unpair => None,
         SystemCommand::Reboot => {
             // Attempt to reboot the system
@@ -115,6 +146,18 @@ mod tests {
     #[test]
     fn bridge_update_is_a_command() {
         assert!(matches!(SystemCommand::try_from(0x09), Ok(SystemCommand::BridgeUpdate)));
+    }
+
+    #[test]
+    fn disconnect_phones_is_a_command() {
+        assert!(matches!(SystemCommand::try_from(0x0A), Ok(SystemCommand::DisconnectPhones)));
+    }
+
+    #[test]
+    fn links_are_read_from_hcitool_output() {
+        let text = "Connections:\n\t> ACL FC:5B:8C:21:AF:AE handle 11 state 1 lm PERIPHERAL AUTH ENCRYPT\n\t< ACL 70:81:EB:2B:1E:89 handle 12 state 1 lm CENTRAL\n\t> SCO not:an:address handle 3\n";
+        assert_eq!(acl_addresses(text), ["FC:5B:8C:21:AF:AE", "70:81:EB:2B:1E:89"]);
+        assert!(acl_addresses("Connections:\n").is_empty());
     }
 
     #[test]
